@@ -1,5 +1,7 @@
 # luci-app-nolag
 
+[![build-ipk](https://github.com/GHYHC/luci-app-nolag/actions/workflows/build.yml/badge.svg)](https://github.com/GHYHC/luci-app-nolag/actions/workflows/build.yml)
+
 一个 OpenWrt / iStoreOS 的 LuCI 流量整形插件：给上下行各设一个安全上限，让下载、上传打满带宽时，游戏和语音依然不卡。
 
 不是按设备或按 IP 限速，而是**按包的特征分类**——UDP 小包和 ICMP 走独立的高优先级通道，与设备无关，有线和 WiFi 都生效。
@@ -72,6 +74,8 @@ burst / cburst 不写死，按速率算（约 1ms 的流量，夹在 2 个 MTU ~
 build_ipk.py                     打包脚本（纯 Python，无第三方依赖）
 tools/fetch-tc.py                取 tc 二进制与 libmnl（不入库）
 tools/fetch-echarts.py           可选：把图表库换成官方完整版
+tools/verify-ipk.py              发布前的包结构校验（28 项）
+.github/workflows/build.yml      GitHub Actions：自动构建 + 打 tag 发 Release
 ipk-nolag/
 ├── control/                     control / postinst / prerm / conffiles
 ├── data/
@@ -98,6 +102,35 @@ python build_ipk.py --arch x86_64
 ```
 
 产物为 `luci-app-nolag_<version>_<arch>.ipk`。
+
+### 自动构建（GitHub Actions）
+
+推到 `main`、提 PR 或手动触发时，流水线（`.github/workflows/build.yml`）会自动构建 x86_64 与 aarch64 两个包，跑完整校验后作为 artifact 上传，保留 30 天。
+
+**发版本只需打个 tag**：
+
+```sh
+git tag v1.5.1
+git push origin v1.5.1
+```
+
+流水线会编译两个架构、校验结构，然后建一个 Release 把 ipk 和 `SHA256SUMS-*.txt` 挂到附件上。重复跑同一个 tag 不会报错，会覆盖已有附件。
+
+流水线分两个阶段：
+
+| 阶段 | 做什么 |
+|---|---|
+| `lint` | Python 语法、shell 语法（`bash -n`）、换行符必须 LF、不提交敏感串 |
+| `build` | 按架构并行：取 tc/libmnl → 打包 → `verify-ipk.py` 校验 → 上传 artifact |
+
+`verify-ipk.py` 检查 28 项，包括：control 字段自洽、`Installed-Size` 与实际体积相符、`Depends` 是否带 `kmod-sched-core`（x86_64 官方镜像不带 `sch_htb`，漏了会静默失效）、必需文件齐全、可执行位正确、包内无 CRLF、`tc.bin` 的 ELF 架构与 `Architecture` 一致、`lib/` 下动态库架构一致。任何一项不过就中断构建。
+
+手动触发时可以指定 tc 的来源版本（默认 24.10.8）：
+
+```
+Actions → build-ipk → Run workflow → OpenWrt 版本
+```
+
 
 页面用的图表库已随仓库提供（自编译精简版，518 KB，只保留折线图 + 图例）。想换成官方完整版可以用 `python tools/fetch-echarts.py`，体积约 1 MB，功能完全覆盖。
 
