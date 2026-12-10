@@ -1,0 +1,214 @@
+name: build-ipk
+
+# 触发方式
+#   push 到 main / PR       -> 构建并上传 artifact（不发布）
+#   push tag v*             -> 构建 + 创建 Release，ipk 挂到附件
+#   手动 workflow_dispatch  -> 可指定 OpenWrt 版本
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      openwrt_release:
+        description: "OpenWrt 版本（tc 二进制来源）"
+        required: false
+        default: "24.10.8"
+
+permissions:
+  contents: write # 打 tag 时需要创建 Release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENWRT_RELEASE: ${{ inputs.openwrt_release || '24.10.8' }}
+
+jobs:
+  # ---------- 静态检查：几秒钟，先拦住低级错误 ----------
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python 语法
+        run: |
+          python -m compileall -q build_ipk.py tools/
+          echo "Python OK"
+
+      - name: Shell 语法
+        run: |
+          # 只检查真正会被当成 shell 执行的文件；etc/config/nolag 是 UCI 格式，不在此列
+          fail=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            if ! bash -n "$f"; then
+              echo "::error file=$f::shell 语法错误"
+              fail=1
+            fi
+          done < <(git ls-files \
+                     'ipk-nolag/data/etc/init.d/*' \
+                     'ipk-nolag/data/etc/hotplug.d/*' \
+                     'ipk-nolag/data/usr/libexec/nolag/*' \
+                     'ipk-nolag/control/postinst' \
+                     'ipk-nolag/control/prerm')
+          [ "$fail" -eq 0 ] && echo "Shell OK"
+          exit "$fail"
+
+      - name: 换行符与敏感串
+        run: |
+          # 这两项放在 tools/lint.py 里，而不是写在 shell 里：
+          # 1) grep 在 Windows 的 Git Bash 下按文本模式读文件会把 CR 吃掉，本地和 CI 结论不一致
+          # 2) 检查规则含口令特征，写在 workflow 里本身就会成为泄漏点
+          python tools/lint.py
+
+  # ---------- 按架构并行构建 ----------
+  build:
+    name: build ${{ matrix.arch }}
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - x86_64
+          - aarch64_cortex-a53
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 读取包版本
+        id: meta
+        run: |
+          ver=$(sed -n 's/^Version:[[:space:]]*//p' ipk-nolag/control/control | head -1)
+          if [ -z "$ver" ]; then
+            echo "::error::control 里没有 Version"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "包版本 $ver / 架构 ${{ matrix.arch }}"
+
+      # tc 与 libmnl 不入库（跨架构 ELF，每份 350~480 KB），构建时按需取
+      - name: 获取 tc 与 libmnl
+        run: |
+          python tools/fetch-tc.py --arch "${{ matrix.arch }}" --release "${{ env.OPENWRT_RELEASE }}"
+          ls -l "ipk-nolag/bins/${{ matrix.arch }}/"
+
+      - name: 确认前端资源
+        run: |
+          f=ipk-nolag/data/www/luci-static/resources/nolag/echarts.min.js
+          if [ ! -s "$f" ]; then
+            echo "仓库里没有 echarts.min.js，改从 CDN 取"
+            python tools/fetch-echarts.py
+          fi
+          ls -l "$f"
+
+      - name: 构建 ipk
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          python build_ipk.py \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
+
+      - name: 校验包结构
+        run: |
+          # 显式指定本次的产物，不用 dist/*.ipk 通配：目录里有别的架构时会张冠李戴
+          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
+          python tools/verify-ipk.py "$IPK" \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: 生成校验和
+        run: |
+          cd dist
+          F="luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
+          sha256sum "$F" > "SHA256SUMS-${{ matrix.arch }}.txt"
+          cat "SHA256SUMS-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk-${{ matrix.arch }}
+          path: |
+            dist/*.ipk
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------- 打 tag 时发布 Release ----------
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 校验下载到的产物
+        run: |
+          ls -l dist
+          cd dist
+          for f in SHA256SUMS-*.txt; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            sha256sum -c "$f"
+          done
+
+      - name: 写发布说明
+        run: |
+          cat > notes.md <<'EOF'
+          ## 安装
+
+          ```sh
+          opkg install luci-app-nolag_<版本>_<架构>.ipk
+          ```
+
+          | 设备 | 选哪个包 |
+          |---|---|
+          | ARM 软路由（EasePi R1、R2S、R4S 等） | `aarch64_cortex-a53` |
+          | x86 软路由 | `x86_64` |
+
+          装完在 LuCI 里打开「网络 → NoLag」，填上下行速度或点一键测速即可。
+
+          ## 注意
+
+          - 依赖 `kmod-sched-core`（x86_64 官方镜像默认不带 `sch_htb`）。
+            若 opkg 因内核版本卡住，先 `opkg update` 再装。
+          - 附件里的 `SHA256SUMS-*.txt` 可用于校验完整性。
+          - 想自己编译请见仓库 README 的「构建」一节。
+          EOF
+          cat notes.md
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          # 可重复运行：已有 Release 就覆盖附件，没有就新建
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖附件"
+            gh release upload "$TAG" dist/*.ipk dist/SHA256SUMS-*.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/*.ipk dist/SHA256SUMS-*.txt \
+              --title "$TAG" \
+              --notes-file notes.md
+          fi
+
+      - name: 输出 Release 地址
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release view "${{ github.ref_name }}" --json url -q .url
