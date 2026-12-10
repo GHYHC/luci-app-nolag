@@ -1,0 +1,263 @@
+#!/bin/sh
+# 双向带宽测速：临时拆除整形 -> 多线程下载/上传 -> 采样网卡计数 -> 恢复整形
+#   下行读 WAN 物理网卡的 rx_bytes，上行读 tx_bytes
+# 用法：speedtest start | status
+# 结果：/tmp/nolag-speedtest.json
+
+. /usr/libexec/nolag/common.sh
+
+RESULT=/tmp/nolag-speedtest.json
+LOCK=/var/lock/nolag-speedtest.lock
+DATA=/tmp/nolag-speedtest.dat
+UPDATA=/tmp/nolag-speedtest.up
+DUR=10
+PER_SRC=2
+
+# 上行测速：能收大体积 POST 的公共端点不多，Cloudflare 的速度测试接口最稳定
+DEF_UP_URL="https://speed.cloudflare.com/__up"
+UPDUR=8
+UP_CONN=6
+UP_SIZE=8
+
+# 国内多源并发：任何一个源失效都不影响整体结果
+DEFAULT_SOURCES="
+https://mirrors.ustc.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+https://mirror.nju.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+https://mirrors.huaweicloud.com/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+https://mirrors.bfsu.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+https://mirrors.sjtug.sjtu.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.5-live-server-amd64.iso
+"
+
+json_emit() {
+	printf '%s\n' "$1" > "$RESULT.tmp" 2>/dev/null && mv "$RESULT.tmp" "$RESULT" 2>/dev/null
+}
+
+fail() {
+	json_emit "{\"state\":\"error\",\"msg\":\"$1\"}"
+	rm -f "$LOCK"
+	exit 1
+}
+
+# 测速期间不拆队列，只把总闸临时抬高。
+#   原来的做法是 tc qdisc del，等于这 20 秒完全裸奔——而“一键优化”往往正是在
+#   已经卡的时候点的，这时候把全家人的游戏裸奔二十秒，体验上说不通。
+#   抬到 4G 相当于放开（物理线路顶不住这个数），测完 reload 恢复原值。
+open_shaper() {
+	local DEV="$1"
+	[ -n "$DEV" ] && [ -e "/sys/class/net/$DEV" ] || return 0
+
+	# 队列本来就不在（防护关闭 / 上行没开）就不用动，本来也没限速
+	$TC qdisc show dev "$DEV" 2>/dev/null | grep -q 'htb 1:' || return 0
+
+	$TC class change dev "$DEV" parent 1: classid 1:1 htb \
+		rate 4000mbit ceil 4000mbit burst 500k cburst 500k 2>/dev/null
+	# prio 必须显式带上：tc class change 不写就按 0 处理，
+	# 普通类会跟实时类平级，测速这二十秒里游戏就失去优先了
+	$TC class change dev "$DEV" parent 1:1 classid 1:20 htb \
+		rate 4000mbit ceil 4000mbit burst 500k cburst 500k prio 2 2>/dev/null
+	return 0
+}
+
+# 无论成功失败都把整形装回去
+restore_shaper() {
+	[ -n "$1" ] && [ -e "/sys/class/net/$1" ] || return 0
+	/etc/init.d/nolag reload >/dev/null 2>&1
+}
+
+# 采样网卡计数：$1=计数文件 $2=秒数 $3=进度起点 $4=进度跨度
+sample_counter() {
+	local CF="$1" D="$2" PB="$3" PS="$4" i N
+	: > "$DATA"
+	i=0
+	N=$((D * 2))
+	while [ $i -lt $N ]; do
+		sleep 0.5
+		printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime)" \
+			"$(cat "$CF" 2>/dev/null || echo 0)" >> "$DATA"
+		i=$((i+1))
+		json_emit "{\"state\":\"running\",\"progress\":$((PB + i * PS / N))}"
+	done
+}
+
+# 丢掉前 25% 的采样点（TCP 慢启动阶段）：
+#   avg  = 稳定段平均速率（受源站抖动影响大）
+#   peak = 稳定段任意 2 秒窗口的最高速率（更接近线路真实能力）
+calc_rate() {
+	awk '{n++; t[n]=$1; b[n]=$2} END {
+		if (n < 6) { print "0 0"; exit }
+		s = int(n * 0.25) + 1
+		dt = t[n] - t[s]
+		if (dt <= 0) { print "0 0"; exit }
+		avg = (b[n] - b[s]) * 8 / dt / 1000000
+		peak = 0
+		for (i = s; i + 4 <= n; i++) {
+			w = t[i+4] - t[i]
+			if (w <= 0) continue
+			r = (b[i+4] - b[i]) * 8 / w / 1000000
+			if (r > peak) peak = r
+		}
+		if (peak < avg) peak = avg
+		printf "%.0f %.0f\n", avg, peak
+	}' "$DATA"
+}
+
+run_test() {
+	local TC IF WAN WANX SRC URL i N P U0 MBPS PEAK BYTES SECS
+	local TOTAL UPAVG UPPEAK UPTOTAL=0 UPSTATE UPBYTES
+
+	echo $$ > "$LOCK"
+
+	TC=$(find_tc) || fail "系统缺少 tc 命令"
+	IF=$(detect_ifname 2>/dev/null)
+	[ -n "$IF" ] || fail "找不到可用于测速的接口"
+	command -v curl >/dev/null 2>&1 || fail "缺少 curl，无法测速"
+
+	# 从 WAN 物理网卡的收发计数算真实速率（整形在 LAN 侧，不影响这里）
+	WAN=$(uci -q get network.wan.device)
+	[ -n "$WAN" ] || WAN=$(iface_dev wan)
+	set -- $WAN
+	WAN="${1%%.*}"
+	[ -e "/sys/class/net/$WAN/statistics/rx_bytes" ] || WAN=eth0
+	[ -e "/sys/class/net/$WAN/statistics/rx_bytes" ] || fail "找不到 WAN 网卡"
+
+	SRC=$(uci -q get nolag.@nolag[0].speedtest_urls)
+	[ -n "$SRC" ] || SRC="$DEFAULT_SOURCES"
+
+	# 放开整形（不拆除），否则测到的是天花板而不是线路能力
+	open_shaper "$IF"
+	trap 'restore_shaper "$IF"' INT TERM EXIT
+
+	json_emit "{\"state\":\"running\",\"progress\":0,\"iface\":\"$IF\"}"
+
+	# ---------- 下行 ----------
+	for URL in $SRC; do
+		i=0
+		while [ $i -lt $PER_SRC ]; do
+			curl -s -o /dev/null --max-time $DUR "$URL" 2>/dev/null &
+			i=$((i+1))
+		done
+	done
+
+	sample_counter "/sys/class/net/$WAN/statistics/rx_bytes" $DUR 0 60
+	wait
+
+	set -- $(calc_rate)
+	MBPS=$1
+	PEAK=$2
+
+	BYTES=$(awk 'NR==1{a=$2} END{print $2 - a}' "$DATA")
+	SECS=$(awk 'NR==1{a=$1} END{printf "%.1f", $1 - a}' "$DATA")
+
+	if [ "${PEAK:-0}" -lt 5 ]; then
+		restore_shaper "$IF"
+		trap - INT TERM EXIT
+		rm -f "$DATA"
+		fail "测速失败：几乎没有流量（可能所有测速源都不可达），请稍后再试或手动填写"
+	fi
+
+	# ---------- 上行 ----------
+	# 上行整形如果开着，得先拆掉，否则测到的是自己设的天花板
+	UPSTATE=done
+	UPAVG=0
+	UPPEAK=0
+	UPBYTES=0
+	WANX=$(detect_wan 2>/dev/null)
+
+	if [ -n "$WANX" ] && [ -e "/sys/class/net/$WANX" ]; then
+		open_shaper "$WANX"
+
+		UPURL=$(uci -q get nolag.@nolag[0].speedtest_up_url)
+		[ -n "$UPURL" ] || UPURL="$DEF_UP_URL"
+
+		# 用零填充文件当上传载荷（http 请求体不会被压缩，够用）
+		dd if=/dev/zero of="$UPDATA" bs=1M count=$UP_SIZE 2>/dev/null
+
+		if [ -s "$UPDATA" ]; then
+			i=0
+			while [ $i -lt $UP_CONN ]; do
+				curl -s -o /dev/null --max-time $((UPDUR + 4)) -X POST \
+					-H 'Content-Type: application/octet-stream' \
+					--data-binary "@$UPDATA" "$UPURL" 2>/dev/null &
+				i=$((i+1))
+			done
+
+			sample_counter "/sys/class/net/$WAN/statistics/tx_bytes" $UPDUR 60 35
+			wait
+
+			set -- $(calc_rate)
+			UPAVG=$1
+			UPPEAK=$2
+			UPBYTES=$(awk 'NR==1{a=$2} END{print $2 - a}' "$DATA")
+
+			[ "${UPPEAK:-0}" -lt 3 ] && UPSTATE=skip
+		else
+			UPSTATE=skip
+		fi
+		rm -f "$UPDATA"
+	else
+		UPSTATE=skip
+	fi
+
+	restore_shaper "$IF"
+	trap - INT TERM EXIT
+
+	# 只折算「下行上限」这一个数：峰值 x 0.89，取到 5 的整数倍
+	#   峰值读的是网卡收包计数，含以太网帧头/PPPoE 开销约 1.4%；
+	#   再留约 9% 安全余量，落在 IP 层能力的 91% 左右，实测不丢包。
+	#   普通/实时（游戏语音）等档位比例由 init.d 的 shape_rates() 统一推导，
+	#   这里不再产出，避免两处公式各说各话。
+	TOTAL=$(awk -v m="$PEAK" 'BEGIN{
+		total = int(m * 0.89 / 5) * 5
+		if (total < 10) total = 10
+		print total
+	}')
+
+	# 上行同理，也只给总数：实测上行峰值 x 0.9，取到 5 的整数倍
+	#   （上行队列在运营商侧更浅，留 10% 余量比下行更需要）
+	UPTOTAL=$(awk -v m="${UPPEAK:-0}" 'BEGIN{
+		if (m < 3) { print 0; exit }
+		t = int(m * 0.9 / 5) * 5
+		if (t < 5) t = 5
+		print t
+	}')
+
+	if [ "$UPSTATE" = "done" ] && [ "${UPTOTAL:-0}" -lt 5 ]; then
+		UPSTATE=skip
+	fi
+
+	json_emit "{\"state\":\"done\",\"mbps\":$PEAK,\"avg\":$MBPS,\"peak\":$PEAK,\"total\":$TOTAL,\"bytes\":$BYTES,\"seconds\":$SECS,\"iface\":\"$IF\",\"wan\":\"$WAN\",\"up_state\":\"$UPSTATE\",\"up_mbps\":$UPPEAK,\"up_avg\":$UPAVG,\"up_total\":$UPTOTAL,\"up_bytes\":$UPBYTES}"
+
+	if [ "$UPSTATE" = "done" ]; then
+		logger -t nolag "测速完成：下行峰值 ${PEAK}Mbps（均值 ${MBPS}）→ 上限 ${TOTAL}M；上行峰值 ${UPPEAK}Mbps（均值 ${UPAVG}）→ 上限 ${UPTOTAL}M"
+	else
+		logger -t nolag "测速完成：下行峰值 ${PEAK}Mbps（均值 ${MBPS}）→ 上限 ${TOTAL}M；上行测速跳过"
+	fi
+	rm -f "$DATA" "$LOCK"
+}
+
+case "$1" in
+	start)
+		if [ -f "$LOCK" ]; then
+			OLD=$(cat "$LOCK" 2>/dev/null)
+			if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then
+				echo '{"state":"running"}'
+				exit 0
+			fi
+		fi
+		json_emit '{"state":"starting","progress":0}'
+		( run_test ) >/dev/null 2>&1 &
+		echo "{\"state\":\"started\"}"
+		;;
+	status)
+		if [ -f "$RESULT" ]; then
+			cat "$RESULT"
+		else
+			echo '{"state":"idle"}'
+		fi
+		;;
+	*)
+		echo "用法: $0 start|status" >&2
+		exit 1
+		;;
+esac

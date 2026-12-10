@@ -1,0 +1,17 @@
+Package: luci-app-nolag
+Version: 1.5.1-1
+Depends: libc, luci-base, curl, kmod-sched-core
+Source: package/luci-app-nolag
+SourceName: luci-app-nolag
+License: GPL-2.0-only
+Section: luci
+Maintainer: local
+Architecture: aarch64_cortex-a53
+Installed-Size: 511311
+Description: 下载、上传都不再拖累游戏和语音，全家设备同时上网也顺畅。
+ 给上下行流量各设一个安全上限，消除满速时的缓冲区膨胀与丢包；
+ 游戏、语音、DNS 等 UDP 小包走独立优先通道，与设备无关，有线和 WiFi 都生效。
+ 内置双向测速：自动测出宽带上下行速度并按最优比例配好参数，不需要懂任何原理。
+ 高级设置里只需填上行/下行各一个总上限，其余档位自动按比例配好；
+ 另有一个「均衡 / 激进」开关，决定游戏语音能占多少带宽。
+ IPv4 与 IPv6 同时生效（游戏、语音大量走 IPv6），实时显示外网延迟与抖动。

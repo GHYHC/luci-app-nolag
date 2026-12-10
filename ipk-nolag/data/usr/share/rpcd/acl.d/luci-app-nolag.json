@@ -1,0 +1,23 @@
+{
+	"luci-app-nolag": {
+		"description": "Grant access to LuCI app nolag (anti-lag traffic shaping)",
+		"read": {
+			"file": {
+				"/usr/libexec/nolag/status": [ "exec" ],
+				"/usr/libexec/nolag/interfaces": [ "exec" ],
+				"/usr/libexec/nolag/speedtest": [ "exec" ],
+				"/usr/libexec/nolag/rates": [ "exec" ]
+			},
+			"uci": [ "nolag" ]
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/nolag/status": [ "exec" ],
+				"/usr/libexec/nolag/interfaces": [ "exec" ],
+				"/usr/libexec/nolag/speedtest": [ "exec" ],
+				"/etc/init.d/nolag": [ "exec" ]
+			},
+			"uci": [ "nolag" ]
+		}
+	}
+}

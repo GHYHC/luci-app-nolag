@@ -1,0 +1,16 @@
+#!/bin/sh
+# 供页面实时预览：把「总上限」换算成三档配比。
+# 公式只有一份（common.sh 的 shape_rates），init.d 下发规则时用的也是它，
+# 页面不必自己再算一遍，避免两边数字对不上。
+# 用法: rates <下行总上限> [上行总上限] [模式 balanced|aggressive]
+# 输出: {"d":[总,普通,实时,实时峰值],"u":[...]}   单位 Mbps
+
+. /usr/libexec/nolag/common.sh
+
+m="${3:-balanced}"
+d=$(shape_rates "${1:-860}" "$m")
+u=$(shape_rates "${2:-60}" "$m")
+
+printf '{"d":[%s],"u":[%s]}\n' \
+	"$(echo $d | awk '{printf "%d,%d,%d,%d", $1, $2, $3, $4}')" \
+	"$(echo $u | awk '{printf "%d,%d,%d,%d", $1, $2, $3, $4}')"

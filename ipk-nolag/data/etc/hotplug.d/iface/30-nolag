@@ -1,0 +1,16 @@
+#!/bin/sh
+# PPPoE 重拨兜底：断线秒重连时，netifd 有时会把 down/up 合并成一次事件，
+# procd 的 interface trigger 就漏掉了，pppoe-wan 重建后 htb 不在，
+# 上行保护会静默失效（页面还显示“防护中”）。这里监听 ifup 补一道。
+[ "$ACTION" = "ifup" ] || exit 0
+
+case "$INTERFACE" in
+	wan|wan6|pppoe*|ppp*) ;;
+	*) exit 0 ;;
+esac
+
+# 接口刚 up 时 l3_device 可能还没建好，等一会儿再重下发
+( sleep 2; /etc/init.d/nolag reload >/dev/null 2>&1; \
+  logger -t nolag "接口 $INTERFACE 上线，已重新下发整形规则" ) >/dev/null 2>&1 &
+
+exit 0

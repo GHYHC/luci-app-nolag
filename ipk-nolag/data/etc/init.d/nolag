@@ -1,0 +1,305 @@
+#!/bin/sh /etc/rc.common
+# 流量整形（htb 三层），参数来自 /etc/config/nolag
+#
+# 下行：装在 LAN 网桥出口（路由器 -> 内网），限制下载把线路压满
+#   1:1   总天花板，防止线路被压满后运营商侧丢小包
+#   1:20  普通类：TCP 下载、视频、QUIC 等大流量，低优先级
+#   1:30  实时类：UDP 小包 + ICMP 回显（游戏/语音/DNS/ping），最高优先级
+#
+# 上行：装在 WAN 出口（内网 -> 运营商），结构同上。
+#   上行被打满比下行更容易卡：家用宽带上行只有几十兆，一个网盘同步/直播就能占满，
+#   运营商侧队列一堆积就是几百毫秒延迟 + 连带丢包。这里在本地先把队列排好序。
+START=99
+STOP=10
+USE_PROCD=1
+
+. /usr/libexec/nolag/common.sh
+
+# burst/cburst 按速率算，不写死：
+#   大约是 1ms 的流量，最少 2 个 MTU。写死的 50k 在高带宽下偏紧（限不住突发超发），
+#   在低带宽下又偏松（20M 时相当于 20ms 的突发，等于放大抖动）。
+burst_of() {
+	awk -v r="$1" 'BEGIN{
+		b = int(r * 125);        # Mbit/s -> 1ms 的字节数
+		if (b < 3200) b = 3200;
+		if (b > 128000) b = 128000;
+		printf "%dk", int(b / 1000 + 0.5);
+	}'
+}
+
+# 把某个设备上的整形拆掉，并把系统默认的 fq_codel 装回去
+# （直接 del 会退回 pfifo_fast，不整形也应该保持公平排队）
+unshape_dev() {
+	local TC="$1" DEV="$2"
+	[ -n "$DEV" ] && [ -e "/sys/class/net/$DEV" ] || return 0
+	$TC qdisc del dev "$DEV" root 2>/dev/null
+	$TC qdisc replace dev "$DEV" root fq_codel 2>/dev/null
+	return 0
+}
+
+# qdisc 建不起来，最常见的原因是内核没装 htb 模块
+# （OpenWrt x86/64 官方镜像默认不带 kmod-sched-core，aarch64 的 iStoreOS 一般自带）。
+# 单独把它测出来，否则日志里只有一句"创建失败"，用户无从下手。
+qdisc_fail_hint() {
+	[ -n "$1" ] && logger -t nolag "ERROR: $1"
+	[ -d /sys/module/sch_htb ] || \
+		logger -t nolag "ERROR: 内核缺少 sch_htb 模块，整形无法生效；请执行 opkg install kmod-sched-core 后重启本服务"
+	return 0
+}
+
+# 实时类的分类规则，上下行共用一套
+#   判据是「UDP/ICMP + 包小」，与设备无关，有线 WiFi 都生效。
+#   IPv4 与 IPv6 都覆盖：现在游戏、微信语音、视频大量优先走 IPv6，
+#   只匹配 IPv4 等于有一半流量拿不到优先，而且出问题时不会报错。
+#   阈值取 1024：游戏上行状态同步包常在 600~900 字节，原来的 512 会漏掉一大批；
+#   视频和下载包是 1400+，不会被误判进来。
+add_classifiers() {
+	local TC="$1" DEV="$2"
+
+	# IPv4 / UDP(17) 且 IP 总长 < 1024（掩码 0x0300 表示总长高字节 < 4）
+	$TC filter add dev "$DEV" parent 1: protocol ip prio 1 u32 \
+		match ip protocol 17 0xff match u16 0x0000 0x0300 at 2 flowid 1:30
+
+	# IPv4 / ICMP echo request(8) 与 echo reply(0)，且总长 < 1024
+	# 用户判断“卡不卡”最常用的就是 ping，让它也走优先通道，否则满速时反而测出高延迟
+	$TC filter add dev "$DEV" parent 1: protocol ip prio 1 u32 \
+		match ip protocol 1 0xff match u8 0x08 0xff at 20 \
+		match u16 0x0000 0x0300 at 2 flowid 1:30
+	$TC filter add dev "$DEV" parent 1: protocol ip prio 1 u32 \
+		match ip protocol 1 0xff match u8 0x00 0xff at 20 \
+		match u16 0x0000 0x0300 at 2 flowid 1:30
+
+	# IPv6 / next-header 17(UDP)，offset 4 是 payload length，同样卡在 1024 以内
+	# 注意 prio 必须和 IPv4 那条错开：tc 的 filter 按 (协议, prio) 建索引，
+	# 同一 prio 下再挂另一个协议会被内核拒绝，而这里失败是静默的（tc 只打一行错误）。
+	$TC filter add dev "$DEV" parent 1: protocol ipv6 prio 2 u32 \
+		match u8 0x11 0xff at 6 match u16 0x0000 0x0300 at 4 flowid 1:30
+
+	# IPv6 / next-header 58(ICMPv6)，ping6 与邻居发现都走这里
+	$TC filter add dev "$DEV" parent 1: protocol ipv6 prio 2 u32 \
+		match u8 0x3a 0xff at 6 match u16 0x0000 0x0300 at 4 flowid 1:30
+
+	# tc filter add 失败时只会往 stderr 打一行，很容易被当成装好了。
+	# 装不全就意味着“只有限速、没有优先”，必须能在日志里看见。
+	local n
+	n=$($TC filter show dev "$DEV" 2>/dev/null | grep -c 'flowid 1:30')
+	if [ "$n" -lt 5 ]; then
+		logger -t nolag "WARN: $DEV 只装上了 $n/5 条分类规则，实时类不完整（检查内核 cls_u32 与 protocol 支持）"
+	fi
+
+	return 0
+}
+
+apply_down() {
+	local TC="$1" IF TOTAL NORMAL RT RT_CEIL BT Bn Br
+
+	IF=$(detect_ifname)
+	if [ -z "$IF" ]; then
+		logger -t nolag "ERROR: 找不到可用于整形的接口，请在页面手动指定"
+		return 0
+	fi
+
+	if [ ! -e "/sys/class/net/$IF" ]; then
+		logger -t nolag "ERROR: 接口 $IF 不存在，下行整形未生效"
+		return 0
+	fi
+
+	# 用户只填一个总数，其余三档由 shape_rates() 统一推导（上下行同一套比例）
+	TOTAL=$(cfg total_rate 860)
+	case "$TOTAL" in
+		''|*[!0-9]*) TOTAL=860;;
+	esac
+	[ "$TOTAL" -ge 5 ] 2>/dev/null || TOTAL=860
+
+	set -- $(shape_rates "$TOTAL" "$(cfg mode balanced)")
+	TOTAL=$1; NORMAL=$2; RT=$3; RT_CEIL=$4
+
+	BT=$(burst_of "$TOTAL")
+	Bn=$(burst_of "$NORMAL")
+	Br=$(burst_of "$RT")
+
+	$TC qdisc del dev "$IF" root 2>/dev/null
+	$TC qdisc add dev "$IF" root handle 1: htb default 20 || {
+		qdisc_fail_hint "下行创建 root qdisc 失败（$IF）"
+		return 0
+	}
+	$TC class add dev "$IF" parent 1: classid 1:1 htb \
+		rate ${TOTAL}mbit ceil ${TOTAL}mbit quantum 15000 burst $BT cburst $BT
+	$TC class add dev "$IF" parent 1:1 classid 1:20 htb \
+		rate ${NORMAL}mbit ceil ${TOTAL}mbit quantum 15000 burst $Bn cburst $BT prio 2
+	$TC qdisc add dev "$IF" parent 1:20 fq_codel limit 4000
+	$TC class add dev "$IF" parent 1:1 classid 1:30 htb \
+		rate ${RT}mbit ceil ${RT_CEIL}mbit quantum 3000 burst $Br cburst $Br prio 0
+	$TC qdisc add dev "$IF" parent 1:30 fq_codel limit 300
+
+	add_classifiers "$TC" "$IF"
+
+	if [ "$(cfg ifname auto)" = "auto" ]; then
+		logger -t nolag "下行整形已下发：$IF（自动选择）总 ${TOTAL}M / 普通 ${NORMAL}M / 实时 ${RT}-${RT_CEIL}M"
+	else
+		logger -t nolag "下行整形已下发：$IF 总 ${TOTAL}M / 普通 ${NORMAL}M / 实时 ${RT}-${RT_CEIL}M"
+	fi
+	return 0
+}
+
+apply_up() {
+	local TC="$1" WAN IF RATES UTOTAL UNORMAL URT UCEIL BT Bn Br
+
+	WAN=$(detect_wan 2>/dev/null)
+
+	# 上行保护关掉时，把之前装在 WAN 上的队列清干净
+	if [ "$(cfg up_enabled 0)" != "1" ]; then
+		[ -n "$WAN" ] && unshape_dev "$TC" "$WAN"
+		return 0
+	fi
+
+	if [ -z "$WAN" ] || [ ! -e "/sys/class/net/$WAN" ]; then
+		logger -t nolag "ERROR: 找不到 WAN 出口（$WAN），上行整形跳过"
+		return 0
+	fi
+
+	# 上下行落在同一个设备上时别打架（极少见：单臂路由）
+	IF=$(detect_ifname 2>/dev/null)
+	[ "$WAN" = "$IF" ] && {
+		logger -t nolag "WAN 与 LAN 同为 $WAN，跳过上行整形"
+		return 0
+	}
+
+	UTOTAL=$(cfg up_total_rate 60)
+	case "$UTOTAL" in
+		''|*[!0-9]*) UTOTAL=60;;
+	esac
+	[ "$UTOTAL" -ge 1 ] 2>/dev/null || UTOTAL=60
+
+	RATES=$(shape_rates "$UTOTAL" "$(cfg mode balanced)")
+	set -- $RATES
+	UTOTAL=$1; UNORMAL=$2; URT=$3; UCEIL=$4
+
+	BT=$(burst_of "$UTOTAL")
+	Bn=$(burst_of "$UNORMAL")
+	Br=$(burst_of "$URT")
+
+	$TC qdisc del dev "$WAN" root 2>/dev/null
+	$TC qdisc add dev "$WAN" root handle 1: htb default 20 || {
+		qdisc_fail_hint "上行创建 root qdisc 失败（$WAN）"
+		return 0
+	}
+	$TC class add dev "$WAN" parent 1: classid 1:1 htb \
+		rate ${UTOTAL}mbit ceil ${UTOTAL}mbit quantum 15000 burst $BT cburst $BT
+	$TC class add dev "$WAN" parent 1:1 classid 1:20 htb \
+		rate ${UNORMAL}mbit ceil ${UTOTAL}mbit quantum 15000 burst $Bn cburst $BT prio 2
+	$TC qdisc add dev "$WAN" parent 1:20 fq_codel limit 1000
+	$TC class add dev "$WAN" parent 1:1 classid 1:30 htb \
+		rate ${URT}mbit ceil ${UCEIL}mbit quantum 3000 burst $Br cburst $Br prio 0
+	$TC qdisc add dev "$WAN" parent 1:30 fq_codel limit 200
+
+	add_classifiers "$TC" "$WAN"
+
+	logger -t nolag "上行整形已下发：$WAN 总 ${UTOTAL}M / 普通 ${UNORMAL}M / 实时 ${URT}-${UCEIL}M"
+	return 0
+}
+
+apply_rules() {
+	local TC
+
+	TC=$(find_tc) || {
+		logger -t nolag "ERROR: 找不到 tc 命令，整形未生效"
+		return 0
+	}
+
+	if [ "$(cfg enabled 1)" != "1" ]; then
+		# 关掉防护时要把已下发的队列真的拆掉，否则“已关闭”只是页面上的一句话
+		remove_rules
+		logger -t nolag "已在配置中禁用，整形规则已移除"
+		return 0
+	fi
+
+	# 开机时给网桥一点时间就绪，再自动挑选接口
+	wait_iface
+	apply_down "$TC"
+	apply_up "$TC"
+	return 0
+}
+
+remove_rules() {
+	local TC IF WAN
+	TC=$(find_tc) || return 0
+
+	# 配置值与自动探测结果可能不同，两个都清
+	for IF in "$(cfg ifname '')" "$(detect_ifname 2>/dev/null)"; do
+		[ -n "$IF" ] || continue
+		[ "$IF" = "auto" ] && continue
+		[ -e "/sys/class/net/$IF" ] || continue
+		unshape_dev "$TC" "$IF" && \
+			logger -t nolag "已移除下行整形规则（$IF）"
+	done
+
+	for WAN in "$(cfg wan_ifname '')" "$(detect_wan 2>/dev/null)"; do
+		[ -n "$WAN" ] || continue
+		[ "$WAN" = "auto" ] && continue
+		[ -e "/sys/class/net/$WAN" ] || continue
+		unshape_dev "$TC" "$WAN" && \
+			logger -t nolag "已移除上行整形规则（$WAN）"
+	done
+	return 0
+}
+
+start_service() {
+	apply_rules
+}
+
+stop_service() {
+	remove_rules
+}
+
+reload_service() {
+	apply_rules
+}
+
+service_triggers() {
+	# /etc/config/nolag 变更（LuCI 点“保存并应用”）时自动 reload
+	procd_add_reload_trigger 'nolag'
+	# LAN 接口重建后重新下发
+	procd_add_reload_interface_trigger 'lan'
+	# WAN 重播（PPPoE 换 IP）后上行出口设备会变，得重新装
+	procd_add_reload_interface_trigger 'wan'
+}
+
+showstatus() {
+	local TC IF WAN CFG
+
+	TC=$(find_tc) || { echo "tc 缺失，整形未生效"; return 1; }
+	IF=$(detect_ifname 2>/dev/null)
+	CFG=$(cfg ifname auto)
+
+	if [ -z "$IF" ]; then
+		echo "找不到可用接口，整形未生效"
+		return 1
+	fi
+
+	if $TC qdisc show dev "$IF" 2>/dev/null | grep -q 'htb 1:'; then
+		if [ "$CFG" = "auto" ]; then
+			echo "下行整形生效中（$IF，自动选择）"
+		else
+			echo "下行整形生效中（$IF，手动指定）"
+		fi
+	else
+		echo "下行整形未生效（$IF 上没有 htb 队列）"
+	fi
+
+	if [ "$(cfg up_enabled 0)" != "1" ]; then
+		echo "上行整形：未开启"
+		return 0
+	fi
+
+	WAN=$(detect_wan 2>/dev/null)
+	if [ -n "$WAN" ] && $TC qdisc show dev "$WAN" 2>/dev/null | grep -q 'htb 1:'; then
+		echo "上行整形生效中（$WAN，上限 $(cfg up_total_rate 60) Mbps）"
+	else
+		echo "上行整形未生效（$WAN 上没有 htb 队列）"
+	fi
+	return 0
+}
+
+EXTRA_COMMANDS="showstatus"
+EXTRA_HELP="	showstatus	显示整形是否真实生效（status 是 procd 内置命令，看的是服务注册状态）"

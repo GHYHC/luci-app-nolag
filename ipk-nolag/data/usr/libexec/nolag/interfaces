@@ -1,0 +1,37 @@
+#!/bin/sh
+# 输出可整形的接口列表（JSON），供 LuCI 下拉框使用
+# [{"name":"br-lan","type":"bridge","up":true,"recommend":true},...]
+
+. /usr/libexec/nolag/common.sh
+
+REC=$(detect_ifname 2>/dev/null)
+
+SEP=''
+printf '['
+for DEV in /sys/class/net/*; do
+	[ -e "$DEV" ] || continue
+	NAME=${DEV##*/}
+	is_virtual "$NAME" && continue
+
+	if [ -e "$DEV/bridge" ]; then
+		TYPE=bridge
+	elif [ -e "$DEV/device" ]; then
+		TYPE=ethernet
+	else
+		TYPE=other
+	fi
+	# VLAN 子接口（带点号）单独标注
+	case "$NAME" in *.*) TYPE=vlan;; esac
+
+	case "$(cat "$DEV/operstate" 2>/dev/null)" in
+		up) UP=true;;
+		*) UP=false;;
+	esac
+
+	if [ "$NAME" = "$REC" ]; then RECJ=true; else RECJ=false; fi
+
+	printf '%s{"name":"%s","type":"%s","up":%s,"recommend":%s}' \
+		"$SEP" "$NAME" "$TYPE" "$UP" "$RECJ"
+	SEP=','
+done
+printf ']\n'

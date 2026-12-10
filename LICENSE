@@ -1,0 +1,35 @@
+luci-app-nolag  —  让下载/上传不再拖累游戏与语音的 LuCI 流量整形插件
+
+Copyright (C) 2026 GHYHC
+
+本程序是自由软件；你可以依据自由软件基金会发布的 GNU 通用公共许可证
+第 2 版（或你选择的任何更新版本）的条款重新发布和/或修改它。
+
+本程序是基于"有用"的目的发布的，但不提供任何担保，甚至不包含适销性或
+适用于特定用途的默示担保。详见 GNU 通用公共许可证。
+
+你应该已经随本程序收到一份 GNU 通用公共许可证的副本；如果没有，请访问
+<https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt> 获取。
+
+SPDX-License-Identifier: GPL-2.0-only
+
+---
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License version 2 as published by the Free
+Software Foundation.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+
+The full text of the license is available at
+<https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt>.
+
+---
+
+随包分发的第三方组件：
+
+  tc (iproute2)       GPL-2.0     从 OpenWrt 官方软件源获取，见 tools/fetch-tc.py
+  libmnl              LGPL-2.1    同上
+  Apache ECharts      Apache-2.0   已随仓库提供（自编译精简版），可用 tools/fetch-echarts.py 换成官方版

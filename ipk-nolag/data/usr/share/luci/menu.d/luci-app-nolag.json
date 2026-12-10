@@ -1,0 +1,14 @@
+{
+	"admin/network/nolag": {
+		"title": "防卡顿",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "nolag/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-nolag" ],
+			"uci": { "nolag": true }
+		}
+	}
+}

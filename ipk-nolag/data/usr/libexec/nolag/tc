@@ -1,0 +1,22 @@
+#!/bin/sh
+# 内置 tc 的统一入口（各架构一份，由构建脚本按 --arch 装入）
+#
+#   tc.bin   真正的 tc 二进制，构建时从 ipk-nolag/bins/<arch>/ 拷贝进来
+#   lib/     它额外需要的动态库（x86_64 上是 libmnl.so.0），用私有路径加载，
+#            不往系统 /usr/lib 里塞文件，避免跟 opkg 的 libmnl0 冲突
+#
+# 系统自带 tc 时不会走到这里（见 common.sh 的 find_tc），所以这层包装
+# 只多一次 exec，正常路径上没有额外开销。
+D=/usr/libexec/nolag
+
+[ -x "$D/tc.bin" ] || {
+	echo "nolag: 缺少内置 tc 二进制（$D/tc.bin）" >&2
+	exit 127
+}
+
+if [ -d "$D/lib" ]; then
+	LD_LIBRARY_PATH="$D/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+	export LD_LIBRARY_PATH
+fi
+
+exec "$D/tc.bin" "$@"

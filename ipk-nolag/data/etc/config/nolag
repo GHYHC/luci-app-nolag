@@ -1,0 +1,19 @@
+
+config nolag 'settings'
+	option enabled '1'
+	# auto = 自动挑选最合适的接口（优先 LAN 网桥 br-lan），也可填 br-lan / eth0 等
+	option ifname 'auto'
+	# 下行上限(Mbps)：所有下行流量的硬上限，建议为实测带宽的 90% 左右
+	# 只需要填这一个数：普通类 / 游戏语音类 / 游戏语音峰值都由 shape_rates() 按比例算出
+	option total_rate '860'
+	# 上行保护：家用宽带上行只有几十兆，不整形的话单个上传就能把游戏拖到几百毫秒
+	# 0 = 只保下行，1 = 上下行都保
+	option up_enabled '0'
+	# 上行上限(Mbps)：建议填实测上行速度 x 0.9，同样只填总数、比例自动推导
+	option up_total_rate '60'
+	# auto = 自动找 WAN 出口（PPPoE 时是 pppoe-wan），也可手动填 pppoe-wan / eth0
+	option wan_ifname 'auto'
+	# 优先级模式：决定游戏/语音能拿多少带宽
+	#   balanced   均衡：实时 5%、峰值 3 倍（默认）
+	#   aggressive 激进：实时 10%、峰值 5 倍（多人语音、直播、远程桌面）
+	option mode 'balanced'

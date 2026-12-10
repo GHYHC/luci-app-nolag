@@ -1,0 +1,23 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+case "$1" in
+	remove|purge)
+		/etc/init.d/nolag stop >/dev/null 2>&1
+		/etc/init.d/nolag disable >/dev/null 2>&1
+
+		# 恢复安装时被注释掉的 rc.local 旧调用
+		if [ -f /etc/rc.local ]; then
+			sed -i -E 's|^# (.*tc-lan-limit.*) *# 已由 luci-app-nolag 接管$|\1|' /etc/rc.local 2>/dev/null
+		fi
+
+		# 移除 ucitrack 注册
+		uci -q delete ucitrack.@nolag[0] >/dev/null 2>&1
+		uci commit ucitrack >/dev/null 2>&1
+		;;
+esac
+
+rm -f /tmp/luci-indexcache* 2>/dev/null
+rm -rf /tmp/luci-modulecache/* 2>/dev/null
+
+exit 0

@@ -1,0 +1,19 @@
+# 统一按 LF 存储：这些脚本会原样装进路由器执行，
+# CRLF 会让 /bin/sh 报 "not found"（Shebang 后面多了 \r）
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.js    text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+LICENSE text eol=lf
+
+# OpenWrt 包内脚本没有扩展名，逐个指定
+ipk-nolag/data/etc/init.d/*        text eol=lf
+ipk-nolag/data/etc/hotplug.d/iface/* text eol=lf
+ipk-nolag/data/usr/libexec/nolag/* text eol=lf
+ipk-nolag/control/postinst         text eol=lf
+ipk-nolag/control/prerm            text eol=lf
+
+*.ipk   binary

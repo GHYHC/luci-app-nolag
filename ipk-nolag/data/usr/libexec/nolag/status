@@ -1,0 +1,92 @@
+#!/bin/sh
+# 输出两次 tc 队列快照（间隔 1 秒），供 LuCI 页面计算实时速率
+# 输出示例：
+#   {"enabled":true,"ifname":"br-lan","ifname_cfg":"auto","auto":true,"active":true,
+#    "wan":"pppoe-wan","up":true,"up_cfg":true,"up_total":65,"a":[...],"b":[...]}
+# 注意：tc -j 里 rate/ceil 的单位是 bytes/s，页面需 x8 转成 bit/s
+
+. /usr/libexec/nolag/common.sh
+
+CFG=$(cfg ifname auto)
+IF=$(detect_ifname 2>/dev/null)
+[ -n "$IF" ] || IF="$CFG"
+
+AUTO=false
+[ "$CFG" = "auto" ] && AUTO=true
+
+if [ "$(cfg enabled 1)" = "1" ]; then ENJ=true; else ENJ=false; fi
+
+# 上行：配置开关 + WAN 出口 + 是否真的装上了
+WAN=$(detect_wan 2>/dev/null)
+[ -n "$WAN" ] || WAN=""
+if [ "$(cfg up_enabled 0)" = "1" ]; then UPCFG=true; else UPCFG=false; fi
+UPTOTAL=$(cfg up_total_rate 60)
+
+# 硬件分载：包由交换机芯片直接转发，不过 CPU 也不进 qdisc，限速会静默失效
+if [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = "1" ]; then
+	HWO=true
+else
+	HWO=false
+fi
+
+# 三档配比由总数推导，页面直接显示这组数字（公式只在 common.sh 里一份）
+MODE=$(cfg mode balanced)
+DR=$(shape_rates "$(cfg total_rate 860)" "$MODE")
+UR=$(shape_rates "$UPTOTAL" "$MODE")
+DRJ=$(echo $DR | awk '{printf "[%d,%d,%d,%d]", $1,$2,$3,$4}')
+URJ=$(echo $UR | awk '{printf "[%d,%d,%d,%d]", $1,$2,$3,$4}')
+
+TC=$(find_tc)
+if [ -z "$TC" ]; then
+	printf '{"enabled":%s,"ifname":"%s","ifname_cfg":"%s","auto":%s,"active":false,"tc_missing":true,"wan":"%s","up":false,"up_cfg":%s,"up_total":%s,"mode":"%s","hw":%s,"dr":%s,"ur":%s,"lat":0,"jit":0,"a":[],"b":[]}\n' \
+		"$ENJ" "$IF" "$CFG" "$AUTO" "$WAN" "$UPCFG" "$UPTOTAL" "$MODE" "$HWO" "$DRJ" "$URJ"
+	exit 0
+fi
+
+if [ ! -e "/sys/class/net/$IF" ]; then
+	printf '{"enabled":%s,"ifname":"%s","ifname_cfg":"%s","auto":%s,"active":false,"if_missing":true,"wan":"%s","up":false,"up_cfg":%s,"up_total":%s,"mode":"%s","hw":%s,"dr":%s,"ur":%s,"lat":0,"jit":0,"a":[],"b":[]}\n' \
+		"$ENJ" "$IF" "$CFG" "$AUTO" "$WAN" "$UPCFG" "$UPTOTAL" "$MODE" "$HWO" "$DRJ" "$URJ"
+	exit 0
+fi
+
+ACT=false
+if $TC qdisc show dev "$IF" 2>/dev/null | grep -q 'htb 1:'; then
+	ACT=true
+fi
+
+UP=false
+if [ -n "$WAN" ] && [ -e "/sys/class/net/$WAN" ] && \
+   $TC qdisc show dev "$WAN" 2>/dev/null | grep -q 'htb 1:'; then
+	UP=true
+fi
+
+# 延迟探测：和下面的 sleep 1 并行跑，不额外拖慢页面。
+# 这是这个插件唯一能“证明有效”的数字——速率高不代表不卡，延迟和抖动才是。
+# 两个目标轮着试，223.5.5.5 走不通（比如被 ICMP 限速）就换 119.29.29.29。
+LATMS=0
+LATJIT=0
+LATTMP=/tmp/.nolag-lat.$$
+(
+	for h in 223.5.5.5 119.29.29.29; do
+		# busybox 的 ping 不支持 -i 小数，也不打逐包 time=，只能读末尾那行汇总
+		r=$(ping -c 2 -W 1 "$h" 2>/dev/null | \
+			sed -n 's#.* = \([0-9.]*\)/\([0-9.]*\)/\([0-9.]*\).*#\1 \2 \3#p')
+		[ -n "$r" ] && { echo "$r"; break; }
+	done
+) > "$LATTMP" 2>/dev/null &
+LPID=$!
+
+A=$($TC -j -s class show dev "$IF" 2>/dev/null | tr -d '\n')
+sleep 1
+B=$($TC -j -s class show dev "$IF" 2>/dev/null | tr -d '\n')
+
+wait $LPID 2>/dev/null
+eval $(awk 'NF>=3{s+=$2; n++; j=$3-$1; if(j>jt)jt=j}
+	END{if(n>0) printf "LATMS=%d LATJIT=%d", s/n+0.5, jt+0.5}' "$LATTMP" 2>/dev/null)
+rm -f "$LATTMP"
+
+[ -n "$A" ] || A='[]'
+[ -n "$B" ] || B='[]'
+
+printf '{"enabled":%s,"ifname":"%s","ifname_cfg":"%s","auto":%s,"active":%s,"wan":"%s","up":%s,"up_cfg":%s,"up_total":%s,"mode":"%s","hw":%s,"dr":%s,"ur":%s,"lat":%s,"jit":%s,"a":%s,"b":%s}\n' \
+	"$ENJ" "$IF" "$CFG" "$AUTO" "$ACT" "$WAN" "$UP" "$UPCFG" "$UPTOTAL" "$MODE" "$HWO" "$DRJ" "$URJ" "$LATMS" "$LATJIT" "$A" "$B"
