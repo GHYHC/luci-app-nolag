@@ -310,6 +310,15 @@ jobs:
             若 opkg 因内核版本卡住，先 `opkg update` 再装。
           - 附件里的 `SHA256SUMS-*.txt` 可用于校验完整性。
           - 想自己编译请见仓库 README 的「构建」一节。
+
+          ## 25.x 固件（apk）
+
+          iStoreOS 25.x 起包管理器换成 apk，附件里的 `.apk` 与 `.ipk` 是同一份
+          文件树（apk 直接由 ipk 的 data.tar.gz 生成），装哪个取决于固件版本：
+
+          ```sh
+          apk add --allow-untrusted ./luci-app-nolag_<版本>-r1_<架构>.apk
+          ```
           EOF
           cat notes.md
 
@@ -324,10 +333,10 @@ jobs:
           # 可重复运行：已有 Release 就覆盖附件，没有就新建
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖附件"
-            gh release upload "$TAG" dist/*.ipk dist/SHA256SUMS-*.txt --clobber
+            gh release upload "$TAG" dist/*.ipk dist/*.apk dist/SHA256SUMS-*.txt --clobber
           else
             gh release create "$TAG" \
-              dist/*.ipk dist/SHA256SUMS-*.txt \
+              dist/*.ipk dist/*.apk dist/SHA256SUMS-*.txt \
               --title "$TAG" \
               --notes-file notes.md
           fi
