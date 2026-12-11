@@ -1,5 +1,5 @@
 Package: luci-app-nolag
-Version: 1.5.2-1
+Version: 1.5.3-1
 Depends: libc, luci-base, curl, kmod-sched-core
 Source: package/luci-app-nolag
 SourceName: luci-app-nolag

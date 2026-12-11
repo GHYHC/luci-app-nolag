@@ -43,6 +43,41 @@ unshape_dev() {
 	return 0
 }
 
+# 记下「上一次把整形下到了哪个设备」，用于下次下发时清掉上一任。
+#
+# 起因：页面把「生效接口」从 br-lan 改成 eth2 时，新的一套建在 eth2 上，
+# 但 br-lan 那套没人拆，会一直生效 —— 用户以为换了接口，实际两个口都在限速。
+# 光靠配置值也推不出来（改完配置后旧值就没了），所以落一个运行期记录。
+#
+# 清理只认 handle 1: 的 htb（见 unshape_dev），用户自己的 cake / SQM 不会被误删。
+STATE_DIR=/var/run/nolag
+
+note_dev() {
+	local kind="$1" dev="$2"
+	[ -n "$kind" ] || return 0
+	mkdir -p "$STATE_DIR" 2>/dev/null
+	if [ -n "$dev" ]; then
+		echo "$dev" > "$STATE_DIR/$kind" 2>/dev/null
+	else
+		rm -f "$STATE_DIR/$kind" 2>/dev/null
+	fi
+	return 0
+}
+
+drop_stale_dev() {
+	local TC="$1" kind="$2" cur="$3" old
+
+	[ -f "$STATE_DIR/$kind" ] || return 0
+	old=$(cat "$STATE_DIR/$kind" 2>/dev/null)
+	[ -n "$old" ] || return 0
+	[ "$old" = "$cur" ] && return 0
+	[ -e "/sys/class/net/$old" ] || return 0
+
+	unshape_dev "$TC" "$old" && \
+		logger -t nolag "已清理上一任整形设备（$old）"
+	return 0
+}
+
 # qdisc 建不起来，最常见的原因是内核没装 htb 模块
 # （OpenWrt x86/64 官方镜像默认不带 kmod-sched-core，aarch64 的 iStoreOS 一般自带）。
 # 单独把它测出来，否则日志里只有一句"创建失败"，用户无从下手。
@@ -124,6 +159,9 @@ apply_down() {
 	Bn=$(burst_of "$NORMAL")
 	Br=$(burst_of "$RT")
 
+	# 先把上一任设备（用户刚改掉的接口）上的队列拆掉，否则那两个口会同时限速
+	drop_stale_dev "$TC" down "$IF"
+
 	$TC qdisc del dev "$IF" root 2>/dev/null
 	$TC qdisc add dev "$IF" root handle 1: htb default 20 || {
 		qdisc_fail_hint "下行创建 root qdisc 失败（$IF）"
@@ -140,6 +178,8 @@ apply_down() {
 
 	add_classifiers "$TC" "$IF"
 
+	note_dev down "$IF"
+
 	if [ "$(cfg ifname auto)" = "auto" ]; then
 		logger -t nolag "下行整形已下发：$IF（自动选择）总 ${TOTAL}M / 普通 ${NORMAL}M / 实时 ${RT}-${RT_CEIL}M"
 	else
@@ -149,7 +189,7 @@ apply_down() {
 }
 
 apply_up() {
-	local TC="$1" WAN IF RATES UTOTAL UNORMAL URT UCEIL BT Bn Br w
+	local TC="$1" WAN IF RATES UTOTAL UNORMAL URT UCEIL BT Bn Br w phys
 
 	WAN=$(detect_wan 2>/dev/null)
 
@@ -159,11 +199,28 @@ apply_up() {
 		for w in "$WAN" "$(iface_dev wan)"; do
 			[ -n "$w" ] && unshape_dev "$TC" "$w"
 		done
+		note_dev up ""
 		return 0
 	fi
 
 	if [ -z "$WAN" ] || [ ! -e "/sys/class/net/$WAN" ]; then
 		logger -t nolag "ERROR: 找不到 WAN 出口（$WAN），上行整形跳过"
+		return 0
+	fi
+
+	# PPPoE 还没拨通时，detect_wan 会退化成物理口（eth0）。
+	# 这时候往物理口下发等于埋一个永远清不掉的隐形限速，直接跳过等 hotplug 补。
+	phys=$(iface_dev wan)
+	if [ "$WAN" = "$phys" ] && wan_pppoe_down; then
+		unshape_dev "$TC" "$WAN" && \
+			logger -t nolag "已清理 WAN 物理口上的残留整形（$WAN）"
+		note_dev up ""
+		logger -t nolag "PPPoE 尚未拨通，上行整形暂缓下发（wan 上线后自动补上）"
+		# 万一个别固件把 down/up 合并成一次事件、hotplug 漏了，再补一次。
+		# NOLAG_NO_RETRY 防止在"拨号一直失败"时无限重排。
+		if [ -z "$NOLAG_NO_RETRY" ]; then
+			( sleep 8; NOLAG_NO_RETRY=1 /etc/init.d/nolag reload >/dev/null 2>&1 ) >/dev/null 2>&1 &
+		fi
 		return 0
 	fi
 
@@ -188,6 +245,16 @@ apply_up() {
 	Bn=$(burst_of "$UNORMAL")
 	Br=$(burst_of "$URT")
 
+	# 自愈：1.5.2 及更早的版本会把上行队列下到 wan 的物理口（PPPoE 未就绪时），
+	# 升级上来的机器里可能还留着。每次下发顺手清一次，只认 handle 1: 的 htb。
+	if [ -n "$phys" ] && [ "$phys" != "$WAN" ]; then
+		unshape_dev "$TC" "$phys" && \
+			logger -t nolag "已清理 WAN 物理口上的残留整形（$phys）"
+	fi
+
+	# 上一任出口
+	drop_stale_dev "$TC" up "$WAN"
+
 	$TC qdisc del dev "$WAN" root 2>/dev/null
 	$TC qdisc add dev "$WAN" root handle 1: htb default 20 || {
 		qdisc_fail_hint "上行创建 root qdisc 失败（$WAN）"
@@ -203,6 +270,8 @@ apply_up() {
 	$TC qdisc add dev "$WAN" parent 1:30 fq_codel limit 200
 
 	add_classifiers "$TC" "$WAN"
+
+	note_dev up "$WAN"
 
 	logger -t nolag "上行整形已下发：$WAN 总 ${UTOTAL}M / 普通 ${UNORMAL}M / 实时 ${URT}-${UCEIL}M"
 	return 0
@@ -234,8 +303,9 @@ remove_rules() {
 	local TC IF WAN
 	TC=$(find_tc) || return 0
 
-	# 配置值与自动探测结果可能不同，两个都清
-	for IF in "$(cfg ifname '')" "$(detect_ifname 2>/dev/null)"; do
+	# 配置值与自动探测结果可能不同，两个都清；
+	# 再加上"上一次下发到的设备"，覆盖用户刚改过生效接口的情况。
+	for IF in "$(cfg ifname '')" "$(detect_ifname 2>/dev/null)" "$(cat "$STATE_DIR/down" 2>/dev/null)"; do
 		[ -n "$IF" ] || continue
 		[ "$IF" = "auto" ] && continue
 		[ -e "/sys/class/net/$IF" ] || continue
@@ -251,13 +321,17 @@ remove_rules() {
 	# detect_wan 会拿到 eth0，规则就下在了物理口；等 PPPoE 起来后探测值变成
 	# pppoe-wan，这一份 queue 再也没人清，卸载/关闭后上行仍在被限速。
 	# 重复的设备会被 unshape_dev 里的 htb 判断挡掉，不会重复打印。
-	for WAN in "$(cfg wan_ifname '')" "$(detect_wan 2>/dev/null)" "$(iface_dev wan)"; do
+	for WAN in "$(cfg wan_ifname '')" "$(detect_wan 2>/dev/null)" "$(iface_dev wan)" "$(cat "$STATE_DIR/up" 2>/dev/null)"; do
 		[ -n "$WAN" ] || continue
 		[ "$WAN" = "auto" ] && continue
 		[ -e "/sys/class/net/$WAN" ] || continue
 		unshape_dev "$TC" "$WAN" && \
 			logger -t nolag "已移除上行整形规则（$WAN）"
 	done
+
+	# 记录本身也失效了，清掉，免得下次下发时拿它去拆别人的队列
+	note_dev down ""
+	note_dev up ""
 	return 0
 }
 

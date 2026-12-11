@@ -118,7 +118,7 @@ EXEC = set()
 for full, rel in walk_data():
     name = os.path.basename(rel)
     if rel.startswith("etc/init.d/") or rel.startswith("etc/hotplug.d/") \
-       or name in ("tc", "tc.bin", "status", "interfaces", "speedtest", "rates"):
+       or name in ("tc", "tc.bin", "status", "interfaces", "speedtest", "rates", "savecfg"):
         EXEC.add(rel)
 
 # 文本统一 CRLF -> LF（ELF 与动态库跳过：tc.bin 是 ELF，lib/ 下是 .so）

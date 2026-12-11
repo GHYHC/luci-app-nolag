@@ -152,6 +152,25 @@ detect_wan() {
 	return 1
 }
 
+# WAN 配的是 PPPoE、但此刻只有物理口可用（= 拨号还没通）时返回 0。
+#
+# 判据故意做得很简单：proto 是 pppoe 的情况下，正确的出口永远是 ppp/pppoe-*，
+# 物理口（eth0）只在拨号没起来时才会被 detect_wan 选中。所以"探测结果 == 物理口"
+# 本身就是"还没拨通"的证据，不需要再去猜 l3_device 或数 ppp 设备——
+# 重拨瞬间 pppoe-wan 往往还在、ubus 已经空了，用设备存在性判断会漏。
+#
+# 这时往物理口下发是错的：数据真正从 pppoe-wan 出网，物理口那份既匹配不到流量、
+# 也永远没人来清，一直挂着，等用户把上行上限改大，它仍按旧值卡 —— 表现就是"改了没效果"。
+# 所以这一轮不下发，交给 hotplug 的「接口 wan 上线」再补。
+wan_pppoe_down() {
+	local proto
+	proto=$(uci -q get network.wan.proto)
+	case "$proto" in
+		pppoe|pppoe-*) return 0;;
+	esac
+	return 1
+}
+
 # 由「总上限」推导三档配比，上下行共用同一套比例（只有这一个公式，页面不再让用户改）
 #   rt     实时类（UDP 小包：游戏/语音/DNS）保障（htb 的 rate）
 #   ceil   实时类峰值（htb 的 ceil，空闲时能借到的上限）

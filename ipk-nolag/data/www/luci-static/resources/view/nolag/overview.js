@@ -9,6 +9,7 @@ var STATUS_CMD = '/usr/libexec/nolag/status';
 var IFACES_CMD = '/usr/libexec/nolag/interfaces';
 var SPEEDTEST_CMD = '/usr/libexec/nolag/speedtest';
 var RATES_CMD = '/usr/libexec/nolag/rates';
+var SAVE_CMD = '/usr/libexec/nolag/savecfg';
 var SVC = '/etc/init.d/nolag';
 var ECHARTS_URL = '/luci-static/resources/nolag/echarts.min.js';
 
@@ -999,8 +1000,13 @@ return view.extend({
 			var dn = fd.input ? parseInt(fd.input.value, 10) : 0;
 			var up = fu.input ? parseInt(fu.input.value, 10) : 0;
 
-			if (!isFinite(dn) || dn < 1) dn = 1;
-			if (!isFinite(up) || up < 1) up = 1;
+			// 输入到一半（空、abc、超出范围）时别拿去算：
+			// 硬按 1 兜底会让预览闪成「1 / 1–1」，看着像配置真被改成了 1M。
+			// 这里直接保留上一组有效配比，等用户改对再刷新。
+			if (!isFinite(dn) || dn < 1 || dn > 100000)
+				return;
+			if (!isFinite(up) || up < 1 || up > 100000)
+				return;
 
 			fs.exec(RATES_CMD, [ String(dn), String(up), view._mode || 'balanced' ]).then(function(res) {
 				var j;
@@ -1108,23 +1114,30 @@ return view.extend({
 			return Promise.resolve();
 		}
 
-		Object.keys(v).forEach(function(k) {
-			uci.set('nolag', 'settings', k, v[k]);
-		});
-
 		view._saveBtnA.disabled = true;
 		view._saveBtnB.disabled = true;
 
-		return uci.save().then(function() {
-			if (!apply)
-				return null;
-			return uci.apply(10);
-		}).then(function() {
+		// 两个按钮都走包内的 savecfg 直接写 /etc/config，不用 LuCI 的 uci.save()：
+		//   · save 把改动存在 rpcd 的会话内存里，不紧跟 apply 就落不了盘 ——
+		//     页面一刷新改动直接消失，而用户看到的是"已保存"；
+		//   · 紧跟 apply 又会发 config.change 事件，procd 的 reload trigger 立刻
+		//     把队列也重下发一遍，于是"只保存"和"保存并应用"变成同一个动作；
+		//   · 配置已经等于磁盘内容时 apply 干脆什么都不做，连事件都不发，
+		//     这时点"保存并应用"就成了一次空操作（规则仍是旧的）。
+		// 直接 commit 不发事件，于是"要不要重新下发"由这里明明白白决定。
+		var args = Object.keys(v).map(function(k) { return k + '=' + v[k]; });
+
+		return fs.exec(SAVE_CMD, args).then(function(res) {
+			if (res.code !== 0)
+				throw new Error(String(res.stderr || res.stdout || _('写入配置失败')).trim());
+
 			view.clearChangeBadge();
+
 			if (!apply) {
-				view.toast(_('已保存，点“保存并应用”后生效'));
+				view.toast(_('已写入配置，规则尚未下发；点“保存并应用”立即生效，重启后也会生效'));
 				return null;
 			}
+
 			return fs.exec(SVC, [ 'reload' ]).then(function() {
 				return new Promise(function(r) { window.setTimeout(r, 1500); });
 			}).then(function() {

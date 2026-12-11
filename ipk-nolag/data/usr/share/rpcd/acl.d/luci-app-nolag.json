@@ -15,6 +15,7 @@
 				"/usr/libexec/nolag/status": [ "exec" ],
 				"/usr/libexec/nolag/interfaces": [ "exec" ],
 				"/usr/libexec/nolag/speedtest": [ "exec" ],
+				"/usr/libexec/nolag/savecfg": [ "exec" ],
 				"/etc/init.d/nolag": [ "exec" ]
 			},
 			"uci": [ "nolag" ]

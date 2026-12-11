@@ -1,0 +1,24 @@
+#!/bin/sh
+# 页面「只保存」用：把值写进 /etc/config/nolag，但**不**重新下发队列。
+#
+# 为什么不直接用 LuCI 的 uci.save()：这台机器的 rpcd 把暂存放在会话内存里，
+# 只有紧接着 uci.apply() 才会落盘，否则页面一刷新就没了 —— 用户看到"已保存"，
+# 实际什么都没写，比没有这个按钮更糟。
+# rpcd 的 apply 又会发 config.change 事件，procd 的 reload trigger 立刻把规则也重下发，
+# 于是「只保存」和「保存并应用」变成同一个动作。所以这里直接用 uci 写盘绕开它。
+#
+# 参数：key=value，只接受已知的配置项（防止被当成任意 uci 写入口）
+# 输出：OK，失败时返回非 0
+
+for kv in "$@"; do
+	k=${kv%%=*}
+	v=${kv#*=}
+	case "$k" in
+		total_rate|up_total_rate|ifname|up_enabled|mode) ;;
+		*) echo "不支持的配置项: $k" >&2; exit 1;;
+	esac
+	uci -q set "nolag.@nolag[0].$k=$v" || exit 1
+done
+
+uci -q commit nolag || exit 1
+echo OK
