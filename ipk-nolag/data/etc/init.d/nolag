@@ -27,11 +27,17 @@ burst_of() {
 	}'
 }
 
-# 把某个设备上的整形拆掉，并把系统默认的 fq_codel 装回去
+# 把某个设备上「我们建的」整形拆掉，并把系统默认的 fq_codel 装回去
 # （直接 del 会退回 pfifo_fast，不整形也应该保持公平排队）
+#
+# 只认 handle 1: 的 htb：这个口上如果是系统自带的 fq_codel，或者用户自己装过
+# cake / SQM，无脑 del + replace 会把别人的队列也换掉，属于越界。
+# 返回 0 表示真的拆掉了一套，返回 1 表示这个口上没有我们的规则——
+# 调用方据此决定要不要打日志，避免"已移除（xxx）"这种没发生也照打印的假信息。
 unshape_dev() {
 	local TC="$1" DEV="$2"
-	[ -n "$DEV" ] && [ -e "/sys/class/net/$DEV" ] || return 0
+	[ -n "$DEV" ] && [ -e "/sys/class/net/$DEV" ] || return 1
+	$TC qdisc show dev "$DEV" 2>/dev/null | grep -q 'htb 1:' || return 1
 	$TC qdisc del dev "$DEV" root 2>/dev/null
 	$TC qdisc replace dev "$DEV" root fq_codel 2>/dev/null
 	return 0
@@ -143,13 +149,16 @@ apply_down() {
 }
 
 apply_up() {
-	local TC="$1" WAN IF RATES UTOTAL UNORMAL URT UCEIL BT Bn Br
+	local TC="$1" WAN IF RATES UTOTAL UNORMAL URT UCEIL BT Bn Br w
 
 	WAN=$(detect_wan 2>/dev/null)
 
 	# 上行保护关掉时，把之前装在 WAN 上的队列清干净
+	# 物理口也要试一次：见 remove_rules 里对 eth0 残留的说明
 	if [ "$(cfg up_enabled 0)" != "1" ]; then
-		[ -n "$WAN" ] && unshape_dev "$TC" "$WAN"
+		for w in "$WAN" "$(iface_dev wan)"; do
+			[ -n "$w" ] && unshape_dev "$TC" "$w"
+		done
 		return 0
 	fi
 
@@ -234,7 +243,15 @@ remove_rules() {
 			logger -t nolag "已移除下行整形规则（$IF）"
 	done
 
-	for WAN in "$(cfg wan_ifname '')" "$(detect_wan 2>/dev/null)"; do
+	# 上行要清三个地方，缺一个就会留下还在生效的队列：
+	#   1) 页面手动指定的 wan_ifname
+	#   2) 当前探测到的出口（PPPoE 下是 pppoe-wan，DHCP/静态下是 eth0）
+	#   3) WAN 的物理设备（iface_dev wan）
+	# 第 3 条是补 1.5.1 及更早版本的坑：PPPoE 刚拨号、ubus 尚未就绪时，
+	# detect_wan 会拿到 eth0，规则就下在了物理口；等 PPPoE 起来后探测值变成
+	# pppoe-wan，这一份 queue 再也没人清，卸载/关闭后上行仍在被限速。
+	# 重复的设备会被 unshape_dev 里的 htb 判断挡掉，不会重复打印。
+	for WAN in "$(cfg wan_ifname '')" "$(detect_wan 2>/dev/null)" "$(iface_dev wan)"; do
 		[ -n "$WAN" ] || continue
 		[ "$WAN" = "auto" ] && continue
 		[ -e "/sys/class/net/$WAN" ] || continue

@@ -4,7 +4,7 @@
 #
 # 用法:
 #   python build_ipk.py --arch x86_64
-#   python build_ipk.py --arch aarch64_cortex-a53 --version 1.5.1-1
+#   python build_ipk.py --arch aarch64_cortex-a53 --version 1.5.2-1
 #
 # 包内 tc 二进制按架构分开放（ipk-nolag/bins/<arch>/），构建时装入：
 #   bins/<arch>/tc        -> /usr/libexec/nolag/tc.bin

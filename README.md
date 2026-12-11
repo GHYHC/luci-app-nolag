@@ -110,8 +110,8 @@ python build_ipk.py --arch x86_64
 **发版本只需打个 tag**：
 
 ```sh
-git tag v1.5.1
-git push origin v1.5.1
+git tag v1.5.2
+git push origin v1.5.2
 ```
 
 流水线会编译两个架构、校验结构，然后建一个 Release 把 ipk 和 `SHA256SUMS-*.txt` 挂到附件上。重复跑同一个 tag 不会报错，会覆盖已有附件。
@@ -142,7 +142,7 @@ Actions → build-ipk → Run workflow → OpenWrt 版本
 
 ```sh
 opkg update
-opkg install luci-app-nolag_1.5.1-1_aarch64_cortex-a53.ipk
+opkg install luci-app-nolag_1.5.2-1_aarch64_cortex-a53.ipk
 ```
 
 装完会自动注册开机启动并立即下发规则。打开 LuCI → 网络 → NoLag 即可。

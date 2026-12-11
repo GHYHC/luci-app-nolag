@@ -174,7 +174,7 @@ jobs:
         run: |
           ver=$(sed -n 's/^Version:[[:space:]]*//p' ipk-nolag/control/control | head -1)
           [ -n "$ver" ] || { echo "::error::control 里没有 Version"; exit 1; }
-          # control 里的 1.5.1-1 对应 apk 的 1.5.1-r1
+          # control 里的 x.y.z-1 对应 apk 的 x.y.z-r1
           base=${ver%-*}
           rel=${ver##*-}
           echo "version=$ver" >> "$GITHUB_OUTPUT"
