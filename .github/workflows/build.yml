@@ -223,7 +223,7 @@ jobs:
 
       - name: 生成 apk
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
           apk mkpkg \
             --info "name:luci-app-nolag" \
             --info "version:${{ steps.meta.outputs.apkver }}" \
@@ -243,14 +243,14 @@ jobs:
 
       - name: 回读 apk 元数据
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
           apk adbdump "$OUT" | sed -n '1,40p'
 
       # 仓库 CI 用 apk mkndx 给整个目录建索引；参数与 iStore 的 repo/Index.mk 保持一致。
       # 注意 --allow-untrusted：仓库侧给索引签名，单个包不需要签名（官方脚本也这么调）。
       - name: 自建索引验证
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
           rm -rf ndx && mkdir -p ndx
           cp "$OUT" ndx/
           ( cd ndx && apk mkndx --root . --keys-dir . --allow-untrusted --output packages.adb ./*.apk )
