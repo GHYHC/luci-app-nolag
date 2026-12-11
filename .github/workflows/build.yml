@@ -144,6 +144,117 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # ---------- 生成 apk（iStore 25.x / OpenWrt apk 仓库用）----------
+  # iStoreOS 24.10 用 opkg(ipk)，25.x 用 apk。apk 是 ADB 二进制格式，只能由
+  # apk-tools 的 mkpkg 生成，所以借 iStore 官方 SDK 里的 host 工具。
+  # 单独成一个 job：SDK 要下载/缓存，且失败不应挡住 ipk 发布。
+  apk:
+    name: apk ${{ matrix.apk_arch }}
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - owrt_arch: x86_64
+            apk_arch: x86_64
+          - owrt_arch: aarch64_cortex-a53
+            apk_arch: aarch64_generic
+    env:
+      SDK_NAME: openwrt-sdk-mini-25.12.2
+      SDK_URL: https://github.com/istoreos/istore-repo/releases/download/tools/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 读取包版本
+        id: meta
+        run: |
+          ver=$(sed -n 's/^Version:[[:space:]]*//p' ipk-nolag/control/control | head -1)
+          [ -n "$ver" ] || { echo "::error::control 里没有 Version"; exit 1; }
+          # control 里的 1.5.1-1 对应 apk 的 1.5.1-r1
+          base=${ver%-*}
+          rel=${ver##*-}
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "apkver=$base-r$rel" >> "$GITHUB_OUTPUT"
+          echo "包版本 $ver -> apk $base-r$rel / 架构 ${{ matrix.apk_arch }}"
+
+      - name: 取 tc 与 libmnl
+        run: |
+          python tools/fetch-tc.py --arch "${{ matrix.owrt_arch }}" --release "${{ env.OPENWRT_RELEASE }}"
+          f=ipk-nolag/data/www/luci-static/resources/nolag/echarts.min.js
+          [ -s "$f" ] || python tools/fetch-echarts.py
+
+      # 先出 ipk，再把它解开当 apk 的文件树：两条流水线用同一份内容，不会跑偏
+      - name: 构建 ipk 作为内容源
+        run: |
+          mkdir -p dist
+          python build_ipk.py --arch "${{ matrix.owrt_arch }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.owrt_arch }}.ipk"
+
+      - name: 下载并解出 SDK host 工具
+        run: |
+          mkdir -p .sdk
+          [ -s ".sdk/${SDK_NAME}.tar.xz" ] || wget -q "${SDK_URL}${SDK_NAME}.tar.xz" -O ".sdk/${SDK_NAME}.tar.xz"
+          tar --strip-components=1 -xJf ".sdk/${SDK_NAME}.tar.xz" "${SDK_NAME}/staging_dir/host"
+          echo "$PWD/staging_dir/host/bin" >> "$GITHUB_PATH"
+
+      - name: 探测 apk 工具能力
+        run: |
+          which apk || true
+          apk --version || true
+          apk mkpkg --help || true
+
+      - name: 铺 apk 文件树
+        run: |
+          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.owrt_arch }}.ipk"
+          rm -rf apkroot control-tmp
+          mkdir -p apkroot control-tmp
+          tar -xOf "$IPK" ./data.tar.gz | tar -xz -C apkroot
+          tar -xOf "$IPK" ./control.tar.gz | tar -xz -C control-tmp
+          sudo chown -R 0:0 apkroot
+          echo "--- 文件树（前 20）---"
+          find apkroot -type f | head -20
+          echo "--- 脚本 ---"
+          ls -l control-tmp/postinst control-tmp/prerm
+
+      - name: 生成 apk
+        run: |
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
+          apk mkpkg \
+            --info "name:luci-app-nolag" \
+            --info "version:${{ steps.meta.outputs.apkver }}" \
+            --info "arch:${{ matrix.apk_arch }}" \
+            --info "license:GPL-2.0-only" \
+            --info "origin:luci-app-nolag" \
+            --info "maintainer:GHYHC" \
+            --info "url:https://github.com/GHYHC/luci-app-nolag" \
+            --info "description:Cap up-down throughput to remove bufferbloat; dedicated UDP priority lane for game and voice; IPv4+IPv6; built-in speed test" \
+            --info "depends:libc luci-base curl kmod-sched-core" \
+            --script "post-install:control-tmp/postinst" \
+            --script "post-deinstall:control-tmp/prerm" \
+            --files apkroot \
+            --output "$OUT"
+          ls -l "$OUT"
+          head -c 4 "$OUT" | xxd
+
+      - name: 回读 apk 元数据
+        run: |
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
+          apk adbdump "$OUT" | head -60 || apk info --who-owns "$OUT" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk-${{ matrix.apk_arch }}
+          path: |
+            dist/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
   # ---------- 打 tag 时发布 Release ----------
   release:
     name: release
