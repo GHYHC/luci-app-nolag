@@ -246,23 +246,16 @@ jobs:
           OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
           apk adbdump "$OUT" | sed -n '1,40p'
 
-      # 仓库 CI 会用 apk mkndx 给整个目录建索引，这里先自己跑一遍，
-      # 索引不了就说明包的 ADB 结构有问题，别等官方 CI 报错
+      # 仓库 CI 用 apk mkndx 给整个目录建索引；参数与 iStore 的 repo/Index.mk 保持一致。
+      # 注意 --allow-untrusted：仓库侧给索引签名，单个包不需要签名（官方脚本也这么调）。
       - name: 自建索引验证
         run: |
           OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
           rm -rf ndx && mkdir -p ndx
           cp "$OUT" ndx/
-          apk mkndx --help >/dev/null 2>&1 || true
-          ( cd ndx && apk mkndx --output APKINDEX.adb *.apk )
-          ls -l ndx
-          apk adbdump ndx/APKINDEX.adb 2>/dev/null | sed -n '1,25p' || true
-
-      - name: 对照 iStore 已有 apk 的节点结构
-        run: |
-          # 拿一个官方仓库里的包做参照，确认我们生成的包在结构上没有少东西
-          curl -sL "https://raw.githubusercontent.com/istoreos/istore-repo/main/bin/apks/aarch64_generic/nas/cpulimit-ng_1.2-1.apk" -o ref.apk || true
-          [ -s ref.apk ] && apk adbdump ref.apk | sed -n '1,25p' || echo "参照包下载失败，跳过"
+          ( cd ndx && apk mkndx --root . --keys-dir . --allow-untrusted --output packages.adb ./*.apk )
+          echo "--- 索引内容 ---"
+          apk adbdump ndx/packages.adb | sed -n '1,30p'
 
       - uses: actions/upload-artifact@v4
         if: always()
