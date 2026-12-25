@@ -2,19 +2,14 @@ name: build-ipk
 
 # 触发方式
 #   push 到 main / PR       -> 构建并上传 artifact（不发布）
-#   push tag v*             -> 构建 + 创建 Release，ipk 挂到附件
-#   手动 workflow_dispatch  -> 可指定 OpenWrt 版本
+#   push tag v*             -> 构建 + 创建 Release，ipk / apk 挂到附件
+#   手动 workflow_dispatch  -> 重新构建一次
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      openwrt_release:
-        description: "OpenWrt 版本（tc 二进制来源）"
-        required: false
-        default: "24.10.8"
 
 permissions:
   contents: write # 打 tag 时需要创建 Release
@@ -22,9 +17,6 @@ permissions:
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  OPENWRT_RELEASE: ${{ inputs.openwrt_release || '24.10.8' }}
 
 jobs:
   # ---------- 静态检查：几秒钟，先拦住低级错误 ----------
@@ -68,17 +60,11 @@ jobs:
           # 2) 检查规则含口令特征，写在 workflow 里本身就会成为泄漏点
           python tools/lint.py
 
-  # ---------- 按架构并行构建 ----------
+  # ---------- 构建 ipk（Architecture: all，一份包适用于所有架构）----------
   build:
-    name: build ${{ matrix.arch }}
+    name: build ipk (all)
     needs: lint
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch:
-          - x86_64
-          - aarch64_cortex-a53
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -94,13 +80,7 @@ jobs:
             exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "包版本 $ver / 架构 ${{ matrix.arch }}"
-
-      # tc 与 libmnl 不入库（跨架构 ELF，每份 350~480 KB），构建时按需取
-      - name: 获取 tc 与 libmnl
-        run: |
-          python tools/fetch-tc.py --arch "${{ matrix.arch }}" --release "${{ env.OPENWRT_RELEASE }}"
-          ls -l "ipk-nolag/bins/${{ matrix.arch }}/"
+          echo "包版本 $ver"
 
       - name: 确认前端资源
         run: |
@@ -116,50 +96,31 @@ jobs:
           rm -rf dist
           mkdir -p dist
           python build_ipk.py \
-            --arch "${{ matrix.arch }}" \
             --version "${{ steps.meta.outputs.version }}" \
-            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
+            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_all.ipk"
 
       - name: 校验包结构
         run: |
-          # 显式指定本次的产物，不用 dist/*.ipk 通配：目录里有别的架构时会张冠李戴
-          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
+          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_all.ipk"
           python tools/verify-ipk.py "$IPK" \
-            --arch "${{ matrix.arch }}" \
+            --arch all \
             --version "${{ steps.meta.outputs.version }}"
-
-      - name: 生成校验和
-        run: |
-          cd dist
-          F="luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.arch }}.ipk"
-          sha256sum "$F" > "SHA256SUMS-${{ matrix.arch }}.txt"
-          cat "SHA256SUMS-${{ matrix.arch }}.txt"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ipk-${{ matrix.arch }}
-          path: |
-            dist/*.ipk
-            dist/SHA256SUMS-${{ matrix.arch }}.txt
+          name: ipk-all
+          path: dist/*.ipk
           if-no-files-found: error
           retention-days: 30
 
   # ---------- 生成 apk（iStore 25.x / OpenWrt apk 仓库用）----------
   # iStoreOS 24.10 用 opkg(ipk)，25.x 用 apk。apk 是 ADB 二进制格式，只能由
   # apk-tools 的 mkpkg 生成，所以借 iStore 官方 SDK 里的 host 工具。
-  # 单独成一个 job：SDK 要下载/缓存，且失败不应挡住 ipk 发布。
+  # 包是架构无关的，apk 的 arch 填 noarch，放在仓库 bin/apks/all/nas_luci/ 下。
   apk:
-    name: apk ${{ matrix.apk_arch }}
+    name: apk (noarch)
     needs: lint
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - owrt_arch: x86_64
-            apk_arch: x86_64
-          - owrt_arch: aarch64_cortex-a53
-            apk_arch: aarch64_generic
     env:
       SDK_NAME: openwrt-sdk-mini-25.12.2
       SDK_URL: https://github.com/istoreos/istore-repo/releases/download/tools/
@@ -179,11 +140,10 @@ jobs:
           rel=${ver##*-}
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "apkver=$base-r$rel" >> "$GITHUB_OUTPUT"
-          echo "包版本 $ver -> apk $base-r$rel / 架构 ${{ matrix.apk_arch }}"
+          echo "包版本 $ver -> apk $base-r$rel"
 
-      - name: 取 tc 与 libmnl
+      - name: 确认前端资源
         run: |
-          python tools/fetch-tc.py --arch "${{ matrix.owrt_arch }}" --release "${{ env.OPENWRT_RELEASE }}"
           f=ipk-nolag/data/www/luci-static/resources/nolag/echarts.min.js
           [ -s "$f" ] || python tools/fetch-echarts.py
 
@@ -191,9 +151,8 @@ jobs:
       - name: 构建 ipk 作为内容源
         run: |
           mkdir -p dist
-          python build_ipk.py --arch "${{ matrix.owrt_arch }}" \
-            --version "${{ steps.meta.outputs.version }}" \
-            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.owrt_arch }}.ipk"
+          python build_ipk.py --version "${{ steps.meta.outputs.version }}" \
+            --out "dist/luci-app-nolag_${{ steps.meta.outputs.version }}_all.ipk"
 
       - name: 下载并解出 SDK host 工具
         run: |
@@ -210,7 +169,7 @@ jobs:
 
       - name: 铺 apk 文件树
         run: |
-          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_${{ matrix.owrt_arch }}.ipk"
+          IPK="dist/luci-app-nolag_${{ steps.meta.outputs.version }}_all.ipk"
           rm -rf apkroot control-tmp
           mkdir -p apkroot control-tmp
           tar -xOf "$IPK" ./data.tar.gz | tar -xz -C apkroot
@@ -223,17 +182,17 @@ jobs:
 
       - name: 生成 apk
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
           apk mkpkg \
             --info "name:luci-app-nolag" \
             --info "version:${{ steps.meta.outputs.apkver }}" \
-            --info "arch:${{ matrix.apk_arch }}" \
+            --info "arch:noarch" \
             --info "license:GPL-2.0-only" \
             --info "origin:luci-app-nolag" \
             --info "maintainer:GHYHC" \
             --info "url:https://github.com/GHYHC/luci-app-nolag" \
             --info "description:Cap up-down throughput to remove bufferbloat; dedicated UDP priority lane for game and voice; IPv4+IPv6; built-in speed test" \
-            --info "depends:libc luci-base curl kmod-sched-core" \
+            --info "depends:libc luci-base curl kmod-sched-core tc-bpf" \
             --script "post-install:control-tmp/postinst" \
             --script "post-deinstall:control-tmp/prerm" \
             --files apkroot \
@@ -243,14 +202,16 @@ jobs:
 
       - name: 回读 apk 元数据
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
           apk adbdump "$OUT" | sed -n '1,40p'
+          apk adbdump "$OUT" | grep -Eq 'arch: *noarch' || { echo "::error::apk arch 不是 noarch"; exit 1; }
+          apk adbdump "$OUT" | grep -q 'tc-bpf' || { echo "::error::apk 依赖里缺少 tc-bpf"; exit 1; }
 
       # 仓库 CI 用 apk mkndx 给整个目录建索引；参数与 iStore 的 repo/Index.mk 保持一致。
       # 注意 --allow-untrusted：仓库侧给索引签名，单个包不需要签名（官方脚本也这么调）。
       - name: 自建索引验证
         run: |
-          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}_${{ matrix.apk_arch }}.apk"
+          OUT="dist/luci-app-nolag-${{ steps.meta.outputs.apkver }}.apk"
           rm -rf ndx && mkdir -p ndx
           cp "$OUT" ndx/
           ( cd ndx && apk mkndx --root . --keys-dir . --allow-untrusted --output packages.adb ./*.apk )
@@ -260,7 +221,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: apk-${{ matrix.apk_arch }}
+          name: apk-noarch
           path: |
             dist/*.apk
           if-no-files-found: warn
@@ -270,7 +231,7 @@ jobs:
   release:
     name: release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, apk]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -278,37 +239,32 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 校验下载到的产物
+      - name: 校验下载到的产物并生成校验和
         run: |
           ls -l dist
           cd dist
-          for f in SHA256SUMS-*.txt; do
-            [ -f "$f" ] || continue
-            echo "== $f"
-            sha256sum -c "$f"
-          done
+          sha256sum *.ipk *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: 写发布说明
         run: |
           cat > notes.md <<'EOF'
           ## 安装
 
-          ```sh
-          opkg install luci-app-nolag_<版本>_<架构>.ipk
-          ```
+          本包与 CPU 架构无关（`Architecture: all`），所有架构用同一个文件：
 
-          | 设备 | 选哪个包 |
-          |---|---|
-          | ARM 软路由（EasePi R1、R2S、R4S 等） | `aarch64_cortex-a53` |
-          | x86 软路由 | `x86_64` |
+          ```sh
+          opkg install luci-app-nolag_<版本>_all.ipk
+          ```
 
           装完在 LuCI 里打开「网络 → NoLag」，填上下行速度或点一键测速即可。
 
           ## 注意
 
-          - 依赖 `kmod-sched-core`（x86_64 官方镜像默认不带 `sch_htb`）。
-            若 opkg 因内核版本卡住，先 `opkg update` 再装。
-          - 附件里的 `SHA256SUMS-*.txt` 可用于校验完整性。
+          - 依赖 `kmod-sched-core`（x86_64 官方镜像默认不带 `sch_htb`）
+            与 `tc-bpf`（提供 `tc` 命令）。若 opkg 因内核版本卡住，先 `opkg update` 再装。
+          - 附件里的 `SHA256SUMS.txt` 可用于校验完整性。
           - 想自己编译请见仓库 README 的「构建」一节。
 
           ## 25.x 固件（apk）
@@ -317,7 +273,7 @@ jobs:
           文件树（apk 直接由 ipk 的 data.tar.gz 生成），装哪个取决于固件版本：
 
           ```sh
-          apk add --allow-untrusted ./luci-app-nolag_<版本>-r1_<架构>.apk
+          apk add --allow-untrusted ./luci-app-nolag_<版本>-r1.apk
           ```
           EOF
           cat notes.md
@@ -333,10 +289,14 @@ jobs:
           # 可重复运行：已有 Release 就覆盖附件，没有就新建
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖附件"
-            gh release upload "$TAG" dist/*.ipk dist/*.apk dist/SHA256SUMS-*.txt --clobber
+            # 先清掉旧附件，避免残留上一版按架构命名的文件
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r n; do
+              [ -n "$n" ] && gh release delete-asset "$TAG" "$n" -y >/dev/null 2>&1 || true
+            done
+            gh release upload "$TAG" dist/*.ipk dist/*.apk dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" \
-              dist/*.ipk dist/*.apk dist/SHA256SUMS-*.txt \
+              dist/*.ipk dist/*.apk dist/SHA256SUMS.txt \
               --title "$TAG" \
               --notes-file notes.md
           fi

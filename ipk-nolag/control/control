@@ -1,12 +1,12 @@
 Package: luci-app-nolag
-Version: 1.5.3-1
-Depends: libc, luci-base, curl, kmod-sched-core
+Version: 1.5.4-1
+Depends: libc, luci-base, curl, kmod-sched-core, tc-bpf
 Source: package/luci-app-nolag
 SourceName: luci-app-nolag
 License: GPL-2.0-only
 Section: luci
 Maintainer: local
-Architecture: aarch64_cortex-a53
+Architecture: all
 Installed-Size: 511311
 Description: 下载、上传都不再拖累游戏和语音，全家设备同时上网也顺畅。
  给上下行流量各设一个安全上限，消除满速时的缓冲区膨胀与丢包；

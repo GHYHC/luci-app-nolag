@@ -2,10 +2,14 @@
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
 # 兜底补齐可执行位（某些解包器会丢权限）
-chmod 755 /usr/libexec/nolag/tc /usr/libexec/nolag/tc.bin /usr/libexec/nolag/status /usr/libexec/nolag/interfaces /usr/libexec/nolag/speedtest /usr/libexec/nolag/rates 2>/dev/null
+chmod 755 /usr/libexec/nolag/status /usr/libexec/nolag/interfaces /usr/libexec/nolag/speedtest /usr/libexec/nolag/rates /usr/libexec/nolag/savecfg 2>/dev/null
 chmod 644 /usr/libexec/nolag/common.sh 2>/dev/null
-chmod 755 /usr/libexec/nolag/lib 2>/dev/null
-chmod 644 /usr/libexec/nolag/lib/* 2>/dev/null
+
+# 1.5.4 起 tc 改由系统包的 tc-bpf 提供，包里不再自带二进制；
+# 从 1.5.3 及更早版本升级时清掉旧版遗留的内置 tc 与私有库目录
+rm -f /usr/libexec/nolag/tc /usr/libexec/nolag/tc.bin 2>/dev/null
+rm -f /usr/libexec/nolag/lib/* 2>/dev/null
+rmdir /usr/libexec/nolag/lib 2>/dev/null
 
 # 装过旧版 tclimit 的话先停掉，避免两套规则抢同一个网卡
 if [ -x /etc/init.d/tclimit ]; then

@@ -3,20 +3,17 @@
 #   ./debian-binary  ./data.tar.gz  ./control.tar.gz
 #
 # 用法:
-#   python build_ipk.py --arch x86_64
-#   python build_ipk.py --arch aarch64_cortex-a53 --version 1.5.2-1
+#   python build_ipk.py
+#   python build_ipk.py --version 1.5.4-1
 #
-# 包内 tc 二进制按架构分开放（ipk-nolag/bins/<arch>/），构建时装入：
-#   bins/<arch>/tc        -> /usr/libexec/nolag/tc.bin
-#   bins/<arch>/*         -> /usr/libexec/nolag/lib/   （额外的动态库，可为空）
-# 脚本本身与架构无关，只有这一份二进制需要区分，所以同一棵 data 树服务所有架构。
-import os, sys, time, tarfile, gzip, shutil, argparse, struct
-
-# ELF e_machine -> OpenWrt 架构名，用来在打包前拦住"装错架构"
-ELF_ARCH = {62: "x86_64", 183: "aarch64_cortex-a53", 3: "i386_pentium4"}
+# 本包是纯 CPU 架构无关的 LuCI 包（Architecture: all）：
+# 包里只有脚本与前端资源，不再携带 tc 之类的 ELF 二进制——tc 由上游
+# 软件源的 tc-bpf 包提供（见 control 里的 Depends），所以同一份 ipk
+# 可以装到所有架构上，无需按架构分别构建。
+import os, sys, time, tarfile, gzip, shutil, argparse
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--arch", required=True, help="目标架构，对应 bins/<arch>/ 目录与 control 的 Architecture")
+ap.add_argument("--arch", default="all", help="Architecture 字段（默认 all，仅调试时需要改）")
 ap.add_argument("--root", default="ipk-nolag", help="包根目录（默认 ipk-nolag）")
 ap.add_argument("--version", default=None, help="覆盖 control 里的 Version")
 ap.add_argument("--out", default=None, help="输出文件名（默认按版本+架构生成）")
@@ -25,31 +22,11 @@ args = ap.parse_args()
 ROOT = args.root
 ARCH = args.arch
 DATA = os.path.join(ROOT, "data")
-BINS = os.path.join(ROOT, "bins", ARCH)
 TMP = "_build_" + ARCH
 NOW = int(time.time())
 
-if not os.path.isdir(BINS):
-    sys.exit("找不到架构目录: %s" % BINS)
-if not os.path.isfile(os.path.join(BINS, "tc")):
-    sys.exit("缺少 tc 二进制: %s/tc" % BINS)
-
-
-def elf_machine(path):
-    with open(path, "rb") as f:
-        h = f.read(20)
-    if h[:4] != b"\x7fELF":
-        return None
-    return struct.unpack("<H", h[18:20])[0]
-
-
-# 打包前先确认 tc 的架构跟 --arch 一致，否则装到机器上是 "not found" 这种最难查的错
-m = elf_machine(os.path.join(BINS, "tc"))
-if m is None:
-    sys.exit("%s/tc 不是 ELF 文件" % BINS)
-want = ELF_ARCH.get(m)
-if want and want != ARCH:
-    sys.exit("架构不符: %s/tc 是 %s (e_machine=%d)，但 --arch 指定 %s" % (BINS, want, m, ARCH))
+if not os.path.isdir(DATA):
+    sys.exit("找不到 data 目录: %s" % DATA)
 
 
 # ---------- 准备临时包树 ----------
@@ -57,18 +34,6 @@ shutil.rmtree(TMP, ignore_errors=True)
 os.makedirs(TMP)
 PKG = os.path.join(TMP, "data")
 shutil.copytree(DATA, PKG)
-
-TC_DST = os.path.join(PKG, "usr/libexec/nolag")
-shutil.copy2(os.path.join(BINS, "tc"), os.path.join(TC_DST, "tc.bin"))
-
-LIB_DST = os.path.join(TC_DST, "lib")
-extra = sorted(f for f in os.listdir(BINS) if f != "tc")
-if extra:
-    os.makedirs(LIB_DST, exist_ok=True)
-    for f in extra:
-        shutil.copy2(os.path.join(BINS, f), os.path.join(LIB_DST, f))
-else:
-    shutil.rmtree(LIB_DST, ignore_errors=True)
 
 
 def norm_crlf(path):
@@ -113,18 +78,18 @@ def add_dir(tf, arcname):
     tf.addfile(ti)
 
 
-# 可执行：init 脚本、hotplug 脚本、libexec 下的工具脚本、tc 的包装层与二进制
+# 可执行：init 脚本、hotplug 脚本、libexec 下的工具脚本
 EXEC = set()
 for full, rel in walk_data():
     name = os.path.basename(rel)
     if rel.startswith("etc/init.d/") or rel.startswith("etc/hotplug.d/") \
-       or name in ("tc", "tc.bin", "status", "interfaces", "speedtest", "rates", "savecfg"):
+       or name in ("status", "interfaces", "speedtest", "rates", "savecfg"):
         EXEC.add(rel)
 
-# 文本统一 CRLF -> LF（ELF 与动态库跳过：tc.bin 是 ELF，lib/ 下是 .so）
+# 文本统一 CRLF -> LF（前端压缩库跳过，避免无故改动大文件）
 changed = []
 for full, rel in walk_data():
-    if rel.endswith(".bin") or rel.startswith("usr/libexec/nolag/lib/"):
+    if rel.endswith(".js"):
         continue
     if norm_crlf(full):
         changed.append(rel)

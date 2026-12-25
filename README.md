@@ -72,9 +72,8 @@ burst / cburst 不写死，按速率算（约 1ms 的流量，夹在 2 个 MTU ~
 
 ```
 build_ipk.py                     打包脚本（纯 Python，无第三方依赖）
-tools/fetch-tc.py                取 tc 二进制与 libmnl（不入库）
 tools/fetch-echarts.py           可选：把图表库换成官方完整版
-tools/verify-ipk.py              发布前的包结构校验（28 项）
+tools/verify-ipk.py              发布前的包结构校验
 .github/workflows/build.yml      GitHub Actions：自动构建 + 打 tag 发 Release
 ipk-nolag/
 ├── control/                     control / postinst / prerm / conffiles
@@ -83,71 +82,57 @@ ipk-nolag/
 │   ├── etc/init.d/nolag         服务：下发 / 拆除整形
 │   ├── etc/hotplug.d/iface/     接口 up 后自动恢复（拨号重连、WAN 抖动）
 │   └── usr/
-│       ├── libexec/nolag/       common.sh（配比公式）status / speedtest / rates / interfaces
+│       ├── libexec/nolag/       common.sh（配比公式）status / speedtest / rates / interfaces / savecfg
 │       └── share/ + www/        LuCI 菜单、ACL、页面
-└── bins/<arch>/                 tc 与动态库（由 fetch 脚本填充）
 ```
 
-`data/` 与架构无关，只有 `bins/<arch>/` 区分。打包时 `bins/<arch>/tc` 改名为 `tc.bin`，其余文件进 `lib/`，由 `tc` 包装层用私有 `LD_LIBRARY_PATH` 加载——不往系统 `/usr/lib` 塞文件，也不跟 opkg 冲突。
+包是**架构无关**的（`Architecture: all`）：`data/` 里只有脚本和前端资源，不含任何 ELF 二进制，一份包适用于所有架构。`tc` 由上游软件源的 `tc-bpf` 包提供（control 里已声明依赖），装好后 `/sbin/tc` 即指向它。
 
 ## 构建
 
-需要 Python 3.6+，不需要交叉编译工具链。
+需要 Python 3.6+，不需要交叉编译工具链，也不需要按架构分别构建。
 
 ```sh
-python tools/fetch-tc.py          # 取 tc + libmnl（两个架构都取）
-
-python build_ipk.py --arch aarch64_cortex-a53
-python build_ipk.py --arch x86_64
+python build_ipk.py               # 产出 luci-app-nolag_<version>_all.ipk
 ```
-
-产物为 `luci-app-nolag_<version>_<arch>.ipk`。
 
 ### 自动构建（GitHub Actions）
 
-推到 `main`、提 PR 或手动触发时，流水线（`.github/workflows/build.yml`）会自动构建 x86_64 与 aarch64 两个包，跑完整校验后作为 artifact 上传，保留 30 天。
+推到 `main`、提 PR 或手动触发时，流水线（`.github/workflows/build.yml`）会自动构建一个架构无关的 ipk 和一个 `noarch` apk，跑完整校验后作为 artifact 上传，保留 30 天。
 
 **发版本只需打个 tag**：
 
 ```sh
-git tag v1.5.3
-git push origin v1.5.3
+git tag v1.5.4
+git push origin v1.5.4
 ```
 
-流水线会编译两个架构、校验结构，然后建一个 Release 把 ipk 和 `SHA256SUMS-*.txt` 挂到附件上。重复跑同一个 tag 不会报错，会覆盖已有附件。
+流水线会构建、校验结构，然后建一个 Release 把 ipk、apk 和 `SHA256SUMS.txt` 挂到附件上。重复跑同一个 tag 不会报错，会覆盖已有附件。
 
-流水线分两个阶段：
+流水线分三个阶段：
 
 | 阶段 | 做什么 |
 |---|---|
 | `lint` | Python 语法、shell 语法（`bash -n`）、换行符必须 LF、不提交敏感串 |
-| `build` | 按架构并行：取 tc/libmnl → 打包 → `verify-ipk.py` 校验 → 上传 artifact |
+| `build` | 打包 ipk → `verify-ipk.py` 校验 → 上传 artifact |
+| `apk` | 借 iStore SDK 的 `apk mkpkg` 把同一棵文件树打成 `noarch` apk 并回读元数据 |
 
-`verify-ipk.py` 检查 28 项，包括：control 字段自洽、`Installed-Size` 与实际体积相符、`Depends` 是否带 `kmod-sched-core`（x86_64 官方镜像不带 `sch_htb`，漏了会静默失效）、必需文件齐全、可执行位正确、包内无 CRLF、`tc.bin` 的 ELF 架构与 `Architecture` 一致、`lib/` 下动态库架构一致。任何一项不过就中断构建。
-
-手动触发时可以指定 tc 的来源版本（默认 24.10.8）：
-
-```
-Actions → build-ipk → Run workflow → OpenWrt 版本
-```
-
+`verify-ipk.py` 会检查：`Architecture` 必须是 `all`、control 字段自洽、`Installed-Size` 与实际体积相符、`Depends` 含 `kmod-sched-core`（x86_64 官方镜像不带 `sch_htb`，漏了会静默失效）与 `tc-bpf`、必需文件齐全、可执行位正确、包内无 CRLF、**包内不能夹带 ELF/动态库**（夹带了就说明架构无关被破坏）。任何一项不过就中断构建。
 
 页面用的图表库已随仓库提供（自编译精简版，518 KB，只保留折线图 + 图例）。想换成官方完整版可以用 `python tools/fetch-echarts.py`，体积约 1 MB，功能完全覆盖。
 
-`build_ipk.py` 做的事：把两棵树按 ipk 规范（`debian-binary` + `control.tar.gz` + `data.tar.gz`）组装，替换 control 里的 `Architecture` / `Version` / `Installed-Size`，统一 CRLF 为 LF，设置可执行位，并在打包前**用 ELF `e_machine` 校验 tc 与 `--arch` 是否匹配**——把 ARM 二进制打进 x86 包这种情况装上去只会报 "not found"，是最难查的错。
-
-支持的架构见 `tools/fetch-tc.py` 里的 `VARIANTS`，加一个架构只需加一行。
+`build_ipk.py` 做的事：把 `ipk-nolag/` 树按 ipk 规范（`debian-binary` + `control.tar.gz` + `data.tar.gz`）组装，替换 control 里的 `Architecture` / `Version` / `Installed-Size`，统一 CRLF 为 LF，设置可执行位。
 
 ## 安装
 
 ```sh
 opkg update
-opkg install luci-app-nolag_1.5.3-1_aarch64_cortex-a53.ipk
+opkg install luci-app-nolag_1.5.4-1_all.ipk
 ```
 
 装完会自动注册开机启动并立即下发规则。打开 LuCI → 网络 → NoLag 即可。
 
-**依赖 `kmod-sched-core`**。OpenWrt **x86/64 官方镜像默认不含** `sch_htb` / `sch_fq_codel`，aarch64 的 iStoreOS 一般自带。control 里已声明这个依赖；如果 opkg 因内核版本卡住，先 `opkg update` 让它从自己的源解析。
+**依赖 `kmod-sched-core` 与 `tc-bpf`**。OpenWrt **x86/64 官方镜像默认不含** `sch_htb` / `sch_fq_codel`，也不预装 `tc`；`tc-bpf` 是上游 iproute2 的精简变体（含 htb / fq_codel 等全部 qdisc，不含 iptables 扩展），提供 `/sbin/tc`。control 里已声明这两个依赖；如果 opkg 因内核版本卡住，先 `opkg update` 让它从自己的源解析。
 
 卸载：
 
@@ -181,7 +166,6 @@ opkg remove luci-app-nolag
 | 上行 65 设定满载 | 59 / 2 Mbps，33.2 / 30.9 ms，丢包 0% |
 | 分类命中 | IPv4 ping +46 包；IPv6 ICMPv6 精确 +60 包（与发包数一致）；1400 字节大包零误收 |
 | 接口重连自愈 | 手工删掉 WAN 队列后触发 `ifup`，10 秒内自动恢复 |
-| 内置 tc 路径 | 移走系统 tc 后规则/状态/日志全正常 |
 
 关于**满载延迟保护**的一项，结论要说得准确一些：
 
@@ -226,4 +210,4 @@ SQM 面向"整条链路限速 + 单一队列"，本插件在它之上多做了**
 
 GPL-2.0-only，见 [LICENSE](LICENSE)。
 
-随包分发的第三方组件：`tc`（iproute2，GPL-2.0）、`libmnl`（LGPL-2.1）、Apache ECharts（Apache-2.0）。
+随包分发的第三方组件：Apache ECharts（Apache-2.0）。`tc` 不再随包分发，由软件源的 `tc-bpf` 提供。

@@ -281,7 +281,7 @@ apply_rules() {
 	local TC
 
 	TC=$(find_tc) || {
-		logger -t nolag "ERROR: 找不到 tc 命令，整形未生效"
+		logger -t nolag "ERROR: 找不到 tc 命令（请安装 tc-bpf），整形未生效"
 		return 0
 	}
 

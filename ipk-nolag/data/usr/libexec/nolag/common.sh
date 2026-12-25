@@ -2,15 +2,11 @@
 # nolag 共享函数库
 # 由 /etc/init.d/nolag 与 /usr/libexec/nolag/{status,interfaces} 引用
 
-TC_FALLBACK=/usr/libexec/nolag/tc
 IF_DEFAULT=br-lan
 
-# 找可用的 tc：
-#   1) 系统自带的优先（用户装过 iproute2 / tc-full 时，版本和本机内核最匹配）
-#   2) 否则用包内自带的（构建时按架构装入，脱机、全新系统也能直接用）
-# 内置 tc 先用 -V 探一次：x86_64 那份是 musl 动态链接，极小概率撞上 glibc 版
-# OpenWrt 或砍掉 loader 的精简系统。探不通就记条日志，但仍把路径交回去——
-# 直接返回 1 会让调用方以为"没装 tc"，实际是装了跑不起来，报错会误导排查。
+# 找可用的 tc。tc 由系统包提供（本包 Depends 里的 tc-bpf，装好后 /sbin/tc
+# 是它的 alternatives 符号链接），包内不再携带架构相关的二进制。
+# 找不到就返回 1，由调用方提示缺少 tc。
 find_tc() {
 	local c
 	for c in /usr/sbin/tc /sbin/tc /usr/bin/tc /bin/tc; do
@@ -18,12 +14,7 @@ find_tc() {
 	done
 	c=$(command -v tc 2>/dev/null)
 	[ -n "$c" ] && { echo "$c"; return 0; }
-
-	[ -x "$TC_FALLBACK" ] || return 1
-	if ! "$TC_FALLBACK" -V >/dev/null 2>&1; then
-		logger -t nolag "内置 tc 无法运行：缺 musl 动态链接器（glibc 系统）或依赖库，建议安装 iproute2-tc" 2>/dev/null
-	fi
-	echo "$TC_FALLBACK"
+	return 1
 }
 
 cfg() {
